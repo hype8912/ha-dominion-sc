@@ -1596,3 +1596,66 @@ async def test_options_flow_fixed_rate_summary_not_empty(
     assert summary.strip()
     assert "Your ." not in summary
     assert "**" in summary
+
+
+async def test_recalculate_summary_gas_only_when_electric_is_none(
+    hass: HomeAssistant,
+    mock_setup_entry: AsyncMock,
+    user_input: dict,
+) -> None:
+    """Electric set to None while gas changes: the summary names gas only.
+
+    Electric must not appear as an "unchanged" clause when it is not priced at
+    all — there is nothing to re-price for it.
+    """
+    entry = _make_entry(hass, user_input)
+    hass.config_entries.async_update_entry(
+        entry,
+        options={CONF_COST_MODE: COST_MODE_NONE, CONF_GAS_COST_MODE: COST_MODE_NONE},
+    )
+
+    mock_coordinator = MagicMock()
+    mock_coordinator.recalculation_lock.locked.return_value = False
+    mock_coordinator.data = MagicMock()
+    mock_coordinator.data.accounts = {"ELECTRIC": MagicMock(), "GAS": MagicMock()}
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = mock_coordinator
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {CONF_COST_MODE: COST_MODE_NONE, CONF_GAS_COST_MODE: COST_MODE_RATE_32S},
+    )
+
+    assert result["step_id"] == "recalculate_history"
+    placeholders = result["description_placeholders"]
+    assert placeholders is not None
+    summary = placeholders["summary"]
+
+    assert "Rate 32S" in summary
+    assert "electric" not in summary.lower()
+
+
+async def test_recalculate_summary_fallback_when_nothing_priced(
+    hass: HomeAssistant,
+    user_input: dict,
+) -> None:
+    """Defensive branch: no priced commodity still yields a usable sentence.
+
+    async_step_init does not route here in that state, so this calls the step
+    directly to pin the fallback rather than leaving a dangling "Your ." string
+    if the routing ever changes.
+    """
+    _, flow = _make_flow_with_service_addr(hass, user_input)
+    flow._new_options = {CONF_COST_MODE: COST_MODE_NONE, CONF_GAS_COST_MODE: COST_MODE_NONE}
+    hass.config_entries.async_update_entry(
+        flow._config_entry,
+        options={CONF_COST_MODE: COST_MODE_NONE, CONF_GAS_COST_MODE: COST_MODE_NONE},
+    )
+
+    result = await flow.async_step_recalculate_history()
+
+    placeholders = result["description_placeholders"]
+    assert placeholders is not None
+    summary = placeholders["summary"]
+    assert summary == "Recalculating re-prices your history with the latest rates."
+    assert "Your ." not in summary

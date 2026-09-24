@@ -207,6 +207,10 @@ To find the exact ID in use: go to **Developer Tools** → **Statistics** and se
 6. For gas (if applicable), scroll to **Gas consumption**, click **Add gas source**, and select `..._gas_energy_consumption`
 7. For gas cost tracking, select **Use an entity tracking the total costs** and choose `..._gas_energy_cost`
 
+> **Pick the statistic, not the sensor.** Searching for "gas" (or "electric") in the cost picker also lists the integration's **Gas accumulated cost** and **Current bill cost to date** sensors, because Home Assistant offers every monetary total as a candidate. Those are diagnostic running totals — "Gas accumulated cost" is the lifetime sum since statistics began, not per-hour cost — and choosing one makes the Energy Dashboard show **$0.00** or wrong costs.
+>
+> Tell them apart by the subtitle in the picker: the statistics you want are labelled **Dominion Energy SC**, while the sensors are labelled with your service address.
+
 | Statistic | Description | Unit |
 |-----------|-------------|------|
 | `dominionsc:<addr>_electric_energy_consumption` | Hourly electric consumption | Wh |
@@ -261,6 +265,12 @@ Each Dominion Energy SC account can only be added once. If you need to reconfigu
 Every schedule carries all the tariff periods the library records, and each interval is priced with the period that was in effect on its own date, so a rate change part-way through your history is handled automatically. The table below lists the earliest recorded period per schedule. Cost shows $0.00 for any interval before that date (for example, before 2025-07-23 for Rate 8, or before 2025-09-01 for either gas rate). This is expected, and it only affects extended backfill or recalculated history.
 
 When an update adds rates for dates that previously had none, the integration posts a one-time notification prompting you to run **Recalculate History** so that stored $0.00 costs are re-priced.
+
+### Energy Dashboard shows $0.00 cost while consumption looks right
+
+The cost source is pointing at the wrong thing. In **Settings** → **Dashboards** → **Energy**, edit the source and confirm its cost is set to the `..._electric_energy_cost` / `..._gas_energy_cost` statistic (subtitle **Dominion Energy SC**) rather than one of the integration's accumulated-cost *sensors*, which the picker lists alongside them. See [Adding statistics to the Energy Dashboard](#adding-statistics-to-the-energy-dashboard).
+
+Home Assistant does not warn when a dashboard references a statistic that has no data — it simply renders $0.00 — so this looks like a calculation failure when it is a wiring problem.
 
 ### Energy Dashboard shows gaps or missing history
 

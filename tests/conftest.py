@@ -8,8 +8,17 @@ import pytest
 import pytest_socket
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.dominionsc.const import CONF_LOGIN_DATA
+from custom_components.dominionsc.const import (
+    CONF_COST_MODE,
+    CONF_LOGIN_DATA,
+    COST_MODE_RATE_8,
+    DOMAIN,
+)
+from custom_components.dominionsc.coordinator import (
+    DominionSCCoordinator,
+)
 
 pytest_plugins = "pytest_homeassistant_custom_component"
 
@@ -109,3 +118,44 @@ def user_input_with_login_data() -> dict[str, str | dict[str, str]]:
         CONF_PASSWORD: "test_password",
         CONF_LOGIN_DATA: {"tfa_token": "test"},
     }
+
+
+# ---------------------------------------------------------------------------
+# Coordinator fixtures and builders
+#
+# Shared by test_coordinator.py, test_cost.py and test_recalculation.py, which
+# were one file until it passed 2,600 lines.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def entry() -> MockConfigEntry:
+    """A config entry with credentials and the default (Rate 8) cost mode."""
+    return MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USERNAME: "user", CONF_PASSWORD: "password"},
+        options={CONF_COST_MODE: COST_MODE_RATE_8},
+    )
+
+
+@pytest.fixture
+def coordinator(hass: HomeAssistant, entry: MockConfigEntry) -> DominionSCCoordinator:
+    """A coordinator with its API client mocked out.
+
+    The client session and cookie jar are patched so constructing the
+    coordinator performs no I/O.
+    """
+    entry.add_to_hass(hass)
+    with (
+        patch(
+            "custom_components.dominionsc.coordinator.create_cookie_jar",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.dominionsc.coordinator.async_create_clientsession",
+            return_value=MagicMock(),
+        ),
+    ):
+        coord = DominionSCCoordinator(hass, entry)
+        coord.api = MagicMock()
+        return coord

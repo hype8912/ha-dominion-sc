@@ -392,3 +392,51 @@ def test_build_cost_mode_choices_full_ordering() -> None:
         COST_MODE_RATE_1,
         COST_MODE_FIXED,
     ]
+
+
+# ---------------------------------------------------------------------------
+# Season boundaries (tariff: "Summer (Billing Month May-September)")
+# ---------------------------------------------------------------------------
+
+# The published rate schedules for Rates 5, 6, 7 and 8 all print
+# "Summer (Billing Month May-September)" / "Winter (Billing Month October-April)".
+# Both seasons share the same first-800 kWh price, so a wrong month mapping is
+# invisible below the boundary and only misprices usage above it -- which is
+# why this is pinned explicitly rather than left to the tiered-cost tests.
+_SUMMER_MONTHS = [5, 6, 7, 8, 9]
+_WINTER_MONTHS = [1, 2, 3, 4, 10, 11, 12]
+
+# RATE_8 current period (2026-07-01 onward), over-800 kWh tier.
+_RATE_8_SUMMER_OVER = 0.17442
+_RATE_8_WINTER_OVER = 0.15253
+
+
+@pytest.mark.parametrize("month", _SUMMER_MONTHS)
+def test_summer_months_use_summer_over_tier(month: int) -> None:
+    """May through September price the over-800 tier at the summer rate."""
+    # 2027 keeps every month inside RATE_8's current period.
+    when = datetime(2027, month, 15)
+    result = _calculate_cost_for_wh(100, when, 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    assert result == pytest.approx(100 * _RATE_8_SUMMER_OVER / 1000), month
+
+
+@pytest.mark.parametrize("month", _WINTER_MONTHS)
+def test_winter_months_use_winter_over_tier(month: int) -> None:
+    """October through April price the over-800 tier at the winter rate."""
+    when = datetime(2027, month, 15)
+    result = _calculate_cost_for_wh(100, when, 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    assert result == pytest.approx(100 * _RATE_8_WINTER_OVER / 1000), month
+
+
+def test_may_is_summer_not_winter() -> None:
+    """Explicit guard on the contested boundary: May is summer, April is winter.
+
+    The dominion-sc-power docs previously said summer began in June; the tariff
+    PDFs say May. If someone "fixes" the month range to match the old docs, this
+    fails rather than silently underpricing every May above 800 kWh.
+    """
+    may = _calculate_cost_for_wh(100, datetime(2027, 5, 15), 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    april = _calculate_cost_for_wh(100, datetime(2027, 4, 15), 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    assert may > april
+    assert may == pytest.approx(100 * _RATE_8_SUMMER_OVER / 1000)
+    assert april == pytest.approx(100 * _RATE_8_WINTER_OVER / 1000)

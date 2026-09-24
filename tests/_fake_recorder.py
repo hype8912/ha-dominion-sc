@@ -89,7 +89,10 @@ class FakeStatisticsStore:
             result[stat_id] = [
                 {"start": r["start"].timestamp(), **{t: r[t] for t in types if t in r}}
                 for r in rows
-                if start_time <= r["start"] < end_time
+                # ``end_time=None`` means "no upper bound" in the real recorder
+                # API, which the recalculation relies on to re-sum every row
+                # through the end of recorded data.
+                if start_time <= r["start"] and (end_time is None or r["start"] < end_time)
             ]
         return result
 

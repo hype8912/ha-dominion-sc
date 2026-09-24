@@ -1254,6 +1254,19 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 await self._async_recalculate_historic_costs_locked(start_date, end_date, new_options)
             except (CannotConnect, ApiException, TimeoutError) as err:
                 _LOGGER.error("Historic cost recalculation failed: %s", err)
+                # ApiException carries the body that could not be parsed. Without
+                # it the log says only "Failed to decode X", which does not
+                # distinguish an API change from an HTML error/login page. The
+                # body can contain session identifiers, so only its shape is
+                # logged at error level; the content needs debug logging.
+                body: str | None = getattr(err, "response_text", None)
+                if body is not None:
+                    _LOGGER.error(
+                        "Unexpected response: %d chars, starts with %r",
+                        len(body),
+                        body.lstrip()[:40],
+                    )
+                    _LOGGER.debug("Full unexpected response body: %s", body[:2000])
                 persistent_notification.async_create(
                     self.hass,
                     (
@@ -1345,7 +1358,16 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 is_tiered = new_cost_mode in RATE_PLAN_REGISTRY
                 billing_cycles: list[tuple[date, date]] = []
                 if is_tiered:
-                    forecast = await self.api.async_get_forecast()
+                    # Prefer the forecast the last poll already fetched. Only
+                    # ``start_date``/``end_date`` are used here, to anchor the
+                    # billing-cycle estimate, so a cached forecast is as good as
+                    # a fresh one -- and re-fetching made an otherwise offline
+                    # operation fail outright whenever that endpoint hiccuped
+                    # (it returns HTML rather than JSON when the session token
+                    # is stale, which is easy to provoke right after a backfill).
+                    forecast = self.data.forecast if self.data else None
+                    if forecast is None:
+                        forecast = await self.api.async_get_forecast()
                     billing_cycles = _estimate_billing_cycles(
                         forecast.start_date,
                         forecast.end_date,
@@ -1455,12 +1477,18 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 datetime.combine(billing_cycles[0][0], datetime.min.time()).replace(tzinfo=tz),
             )
 
+        # No upper bound: every hour from the window start through the end of
+        # recorded consumption is re-priced and re-summed. Stopping at
+        # ``window_end`` would leave the rows after it carrying sums computed
+        # against the old prices, i.e. a step discontinuity in a series whose
+        # whole meaning is cumulative. ``window_end`` therefore bounds nothing
+        # here; it is retained for the log messages below.
         consumption_rows = (
             await get_instance(self.hass).async_add_executor_job(
                 statistics_during_period,
                 self.hass,
                 fetch_start,
-                window_end,
+                None,
                 {consumption_id},
                 "hour",
                 None,
@@ -1472,21 +1500,27 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             _LOGGER.warning("No %s consumption data in %s-%s.", account, start_date, end_date)
             return
 
-        # ── Seed running cost sum from last record before the window ──────────
-        pre_cost_sum = 0.0
-        last_cost = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics,
-            self.hass,
-            1,
-            cost_id,
-            True,
-            {"sum"},
-        )
-        if cost_id in last_cost:
-            last_ts = last_cost[cost_id][0].get("start", 0)
-            last_ts_dt = datetime.fromtimestamp(last_ts, tz=dt_util.UTC) if isinstance(last_ts, (int, float)) else last_ts
-            if last_ts_dt < window_start:
-                pre_cost_sum = float(last_cost[cost_id][0].get("sum") or 0.0)
+        # ── Seed running cost sum from the last record before the window ──────
+        # This must be the last cost row *preceding* window_start, not simply the
+        # newest row overall. ``get_last_statistics`` returns the newest row, which
+        # for any re-pricing of history falls inside (or after) the window — so
+        # seeding from it silently fell back to 0.0 and restarted the cumulative
+        # sum mid-series, leaving recalculated hours on a zero-based baseline while
+        # untouched neighbours kept the original one. ``sum`` is cumulative across
+        # the whole series, so a wrong seed corrupts every later delta.
+        prior_cost_rows = (
+            await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                dt_util.utc_from_timestamp(0),
+                window_start,
+                {cost_id},
+                "hour",
+                None,
+                {"sum"},
+            )
+        ).get(cost_id, [])
+        pre_cost_sum = float(prior_cost_rows[-1].get("sum") or 0.0) if prior_cost_rows else 0.0
 
         # ── Price each row, resetting cumulative usage at cycle boundaries ────
         cost_statistics: list[StatisticData] = []

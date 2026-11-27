@@ -113,7 +113,7 @@ from .const import (
     EXTENDED_BACKFILL_DAYS,
     LOOKBACK_DAYS,
 )
-from .cost import _calculate_cost_for_wh, _resolve_cost_config, _resolve_gas_cost_config
+from .cost import _calculate_cost_for_wh, _rate_plan_is_tiered, _resolve_cost_config, _resolve_gas_cost_config
 from .models import (
     DominionSCAccountData,
     DominionSCData,
@@ -318,6 +318,8 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 if last_gas_cost.get(gas_cost_id):
                     gas_cost_to_date = last_gas_cost[gas_cost_id][0].get("sum")
 
+        electric_cycle_kwh = await self._async_electric_cycle_kwh(canonical_addr, accounts, forecast)
+
         # Return combined struct with accounts and shared data
         return DominionSCData(
             accounts=account_data,
@@ -325,7 +327,43 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             service_addr_account_no=live_service_addr,
             last_updated=dt_util.utcnow(),
             gas_cost_to_date=gas_cost_to_date,
+            electric_cycle_kwh=electric_cycle_kwh,
         )
+
+    async def _async_electric_cycle_kwh(
+        self,
+        service_addr: str,
+        accounts: list[str],
+        forecast: Forecast | None,
+    ) -> float | None:
+        """
+        Sum electric consumption statistics since the billing cycle started.
+
+        Used only to pick the active tier for tiered plans, so it is skipped
+        for other plans. Reads the legacy (sole-register) statistic id; for
+        multi-register installs, or when no statistics exist yet, returns
+        ``None`` and the sensor reports the first tier.
+        """
+        _, _, rate_plan = _resolve_cost_config(self.config_entry.options)
+        if "ELECTRIC" not in accounts or forecast is None or rate_plan is None or not _rate_plan_is_tiered(rate_plan):
+            return None
+        consumption_id, _, _ = _build_statistic_ids(service_addr, "ELECTRIC")
+        cycle_start = dt_util.start_of_local_day(forecast.start_date)
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            cycle_start,
+            None,
+            {consumption_id},
+            "hour",
+            None,
+            {"change"},
+        )
+        series = rows.get(consumption_id)
+        if not series:
+            return None
+        # Electric consumption statistics are stored in Wh.
+        return sum(row.get("change") or 0.0 for row in series) / 1000.0
 
     def _push_cost_statistics(
         self,

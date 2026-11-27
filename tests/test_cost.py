@@ -8,6 +8,7 @@ lines; these exercise pure functions and need no coordinator at all.
 """
 
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 from dominionsc import RATE_2, RATE_5, RATE_7, RATE_8
@@ -331,6 +332,22 @@ def test_cost_tou_rate5_dispatch() -> None:
     dt = datetime(2026, 7, 15, 17, 0, 0, tzinfo=et)
     result = _calculate_cost_for_wh(1000, dt, 0, COST_MODE_RATE_5, 0, RATE_5)
     assert abs(result - 1000 * 0.29907 / 1000) < 1e-9
+
+
+@pytest.mark.parametrize(
+    ("when", "price"),
+    [
+        (datetime(2025, 7, 19, 17, 0, tzinfo=ZoneInfo("America/New_York")), 0.13701),  # Saturday: off-peak
+        (datetime(2025, 9, 1, 17, 0, tzinfo=ZoneInfo("America/New_York")), 0.13701),  # Labor Day: off-peak
+        (datetime(2025, 12, 25, 7, 0, tzinfo=ZoneInfo("America/New_York")), 0.13701),  # Christmas: off-peak
+        (datetime(2025, 7, 21, 17, 0, tzinfo=ZoneInfo("America/New_York")), 0.26900),  # Monday: on-peak
+        (datetime(2026, 1, 15, 13, 0, tzinfo=ZoneInfo("America/New_York")), 0.13701),  # no winter midday window
+    ],
+)
+def test_cost_rate5_superseded_tariff_day_rules(when: datetime, price: float) -> None:
+    """Superseded Rate 5 periods follow the library's weekday, holiday and window rules."""
+    result = _calculate_cost_for_wh(1000, when, 0, COST_MODE_RATE_5, 0, RATE_5)
+    assert result == pytest.approx(price)
 
 
 def test_tou_cost_no_fallback_returns_zero() -> None:

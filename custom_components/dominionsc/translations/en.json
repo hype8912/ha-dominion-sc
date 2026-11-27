@@ -126,6 +126,12 @@
       },
       "typical_cost": {
         "name": "Typical monthly cost"
+      },
+      "current_electric_rate": {
+        "name": "Current electric rate"
+      },
+      "current_gas_rate": {
+        "name": "Current gas rate"
       }
     }
   },

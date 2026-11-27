@@ -31,7 +31,7 @@ Before installing, verify the following:
 
 ### 1. Home Assistant version
 
-This integration requires **Home Assistant 2025.6.3 or newer**. Check your version at **Settings** → **About**.
+This integration requires **Home Assistant 2026.10.0 or newer**. Check your version at **Settings** → **About**.
 
 ### 2. Two-factor authentication (TFA)
 
@@ -175,6 +175,17 @@ These sensors are only created when Dominion's billing forecast is available for
 | Sensor | Description | Unit |
 |--------|-------------|------|
 | **Gas accumulated cost** | Running total of gas cost from long-term statistics (only created when Rate 32S or 32V is selected) | USD |
+
+### Current rate sensors
+
+Created when a rate plan (or Fixed Rate) is selected; not created for "None".
+
+| Sensor | Description | Unit |
+|--------|-------------|------|
+| **Current electric rate** | Price per kWh in effect now for your selected plan. Re-evaluated every minute, so time-of-use periods and the May–September season change are picked up between polls. Attributes show the plan, season, and tier or TOU period. | USD/kWh |
+| **Current gas rate** | Price per therm for your selected gas plan | USD/therm |
+
+For tiered plans (Rates 1, 6, 8) the tier comes from this billing cycle's consumption statistics, which lag the meter by Dominion's data delay. If no statistics exist yet, the first tier is shown and the `tier_usage_known` attribute is `false`. Multi-register (net-metered) accounts always show the first tier. Fixed charges are not included in the rate.
 
 ---
 

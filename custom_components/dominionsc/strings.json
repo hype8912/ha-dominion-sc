@@ -182,6 +182,12 @@
       },
       "gas_cost_to_date": {
         "name": "Gas accumulated cost"
+      },
+      "current_electric_rate": {
+        "name": "Current electric rate"
+      },
+      "current_gas_rate": {
+        "name": "Current gas rate"
       }
     }
   }

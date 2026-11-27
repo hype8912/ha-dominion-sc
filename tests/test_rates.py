@@ -168,8 +168,9 @@ _PRIOR_PERIOD_GAS_RATES = [
 
 # (cost mode, current plan, interval date, on-peak/off-peak/super-off-peak $/kWh)
 # for each superseded TOU period. Rate 5 has two.
+# Weekdays: the superseded TOU tariffs apply on-peak Monday-Friday only, excluding holidays.
 _PRIOR_PERIOD_TOU_RATES = [
-    (COST_MODE_RATE_5, RATE_5, datetime(2024, 9, 15), 0.26139, 0.12940, 0.08303),
+    (COST_MODE_RATE_5, RATE_5, datetime(2024, 9, 16), 0.26139, 0.12940, 0.08303),
     (COST_MODE_RATE_5, RATE_5, datetime(2025, 8, 15), 0.26900, 0.13701, 0.09064),
     (COST_MODE_RATE_7, RATE_7, datetime(2025, 8, 15), 0.15983, 0.09161, 0.08372),
 ]

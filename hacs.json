@@ -1,6 +1,6 @@
 {
   "name": "Dominion Energy SC",
-  "homeassistant": "2025.6.3",
+  "homeassistant": "2026.10.0",
   "hacs": "2.0.5",
   "render_readme": true
 }

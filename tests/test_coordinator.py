@@ -64,6 +64,13 @@ from ._builders import make_forecast, metadata
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _no_cycle_usage_query():
+    """Skip the recorder read behind the current-rate tier lookup (tested separately)."""
+    with patch.object(DominionSCCoordinator, "_async_electric_cycle_kwh", new=AsyncMock(return_value=None)):
+        yield
+
+
 def test_build_statistic_ids_electric() -> None:
     cid, cost_id, prefix = _build_statistic_ids("123 Oak St", "ELECTRIC")
     assert cid == f"{DOMAIN}:123_oak_st_electric_energy_consumption"

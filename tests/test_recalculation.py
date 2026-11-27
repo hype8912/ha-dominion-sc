@@ -35,6 +35,13 @@ from ._builders import make_forecast
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _no_cycle_usage_query():
+    """Skip the recorder read behind the current-rate tier lookup (tested separately)."""
+    with patch.object(DominionSCCoordinator, "_async_electric_cycle_kwh", new=AsyncMock(return_value=None)):
+        yield
+
+
 async def test_recalculate_none_mode_skips(coordinator: DominionSCCoordinator) -> None:
     start, end = date.today() - timedelta(days=2), date.today() - timedelta(days=1)
     with patch.object(coordinator, "_recalculate_one_account", new=AsyncMock()) as one:

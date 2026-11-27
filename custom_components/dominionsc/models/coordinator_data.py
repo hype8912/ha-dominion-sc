@@ -30,6 +30,11 @@ class DominionSCData:
                                 and to build stable statistic IDs.
         last_updated:           UTC timestamp of when this data was fetched.
                                 Exposed as the ``last_updated`` diagnostic sensor.
+        gas_cost_to_date:       Running gas cost from statistics, or ``None``.
+        electric_cycle_kwh:     kWh of electric usage recorded in statistics since
+                                the current billing cycle started, or ``None`` when
+                                unavailable. Selects the tier for the current-rate
+                                sensor; lags the meter by the API's data delay.
 
     """
 
@@ -38,3 +43,4 @@ class DominionSCData:
     service_addr_account_no: str
     last_updated: datetime
     gas_cost_to_date: float | None = None
+    electric_cycle_kwh: float | None = None

@@ -24,22 +24,23 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from datetime import datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from dominionsc import (
     Commodity,
     DemandCharge,
     FlatUsageCharge,
     RatePlan,
-    Season,
     TieredUsageCharge,
     TimeOfUseCharge,
     get_rate_plan_for_date,
     get_rate_plan_history,
+    get_time_of_use_rate,
+    season_for,
 )
+from dominionsc.time_of_use import LOCAL_TIMEZONE
 
 from .const import (
     CONF_COST_MODE,
@@ -54,7 +55,18 @@ from .rates import GAS_RATE_PLAN_REGISTRY, RATE_PLAN_REGISTRY
 
 _LOGGER = logging.getLogger(__name__)
 
-_UTILITY_TZ = ZoneInfo("America/New_York")
+
+def _utility_local_date(when: datetime) -> date:
+    """
+    Return *when*'s calendar date in the utility's timezone.
+
+    Tariff dates and seasons are local to the service territory, which the
+    library defines (``dominionsc.time_of_use.LOCAL_TIMEZONE``). A naive
+    value is read as already local, matching ``get_time_of_use_rate``.
+    """
+    if when.tzinfo is None:
+        return when.date()
+    return when.astimezone(LOCAL_TIMEZONE).date()
 
 
 def _resolve_cost_config(
@@ -105,8 +117,8 @@ def _calculate_tiered_cost(
 
     Args:
         interval_wh:       Wh consumed in this interval.
-        interval_dt:       Start timestamp of the interval; its month determines
-                           summer (May-Sep) vs. winter (Oct-Apr) season.
+        interval_dt:       Start timestamp of the interval; its local date picks
+                           the season via ``dominionsc.season_for``.
         cumulative_wh_before: Total Wh consumed before this interval in the
                            current billing cycle. Used for tier-boundary splits.
         rate_plan:         Library :class:`~dominionsc.RatePlan` containing the
@@ -120,8 +132,7 @@ def _calculate_tiered_cost(
         if not isinstance(charge, TieredUsageCharge):
             continue
 
-        season = Season.SUMMER if 5 <= interval_dt.month <= 9 else Season.WINTER
-        tiers = charge.tiers_by_season[season]
+        tiers = charge.tiers_by_season[season_for(_utility_local_date(interval_dt))]
         # tiers[0] is the lower tier (upper_bound is the boundary in kWh);
         # tiers[1] is the upper tier (upper_bound is None = unbounded).
         upper_bound: Decimal | None = tiers[0].upper_bound
@@ -236,10 +247,9 @@ def _calculate_tou_cost(
     """
     Calculate cost for a single Wh interval under a ``TimeOfUseCharge``.
 
-    Converts the interval timestamp to America/New_York local time, then
-    matches the local clock time against the season's TOU period windows.
-    The first matching non-fallback window wins; if no window matches the
-    fallback period's price is used.
+    The period and price come from ``dominionsc.get_time_of_use_rate``, which
+    owns the season, the clock windows, and each period's weekday and holiday
+    rules. *rate_plan* must be the tariff period in effect at *interval_dt*.
 
     Demand charges (``DemandCharge``) on Rate 7 cannot be computed from
     per-interval data and are silently skipped. A DEBUG log is emitted once
@@ -247,14 +257,15 @@ def _calculate_tou_cost(
 
     Args:
         interval_wh:  Wh consumed in this interval.
-        interval_dt:  Start timestamp, must be timezone-aware for correct
-                      local-time conversion. Naive datetimes fall back to
-                      the system timezone.
+        interval_dt:  Start timestamp. Aware values are converted to the
+                      utility's local time; naive values are read as local.
         rate_plan:    Library :class:`~dominionsc.RatePlan` containing the
                       ``TimeOfUseCharge`` to apply.
 
     Returns:
-        Cost in dollars, or 0.0 if no ``TimeOfUseCharge`` is found.
+        Cost in dollars, or 0.0 when the library cannot price the moment
+        (no ``TimeOfUseCharge``, no matching or fallback period, or outside
+        the plan's effective dates).
 
     """
     if _rate_plan_has_demand(rate_plan):
@@ -263,35 +274,12 @@ def _calculate_tou_cost(
             rate_plan.code,
         )
 
-    for charge in rate_plan.charges:
-        if not isinstance(charge, TimeOfUseCharge):
-            continue
-
-        season = Season.SUMMER if 5 <= interval_dt.month <= 9 else Season.WINTER
-        periods = charge.periods_by_season[season]
-
-        local_dt: datetime = interval_dt.astimezone(_UTILITY_TZ)
-        local_time: time = local_dt.time().replace(second=0, microsecond=0)
-
-        fallback_price = None
-        for period in periods:
-            if period.fallback:
-                fallback_price: Decimal = period.price_per_unit
-                continue
-            for window in period.windows:
-                if window.start <= window.end:
-                    # Normal (non-crossing) window: [start, end)
-                    matched: bool = window.start <= local_time < window.end
-                else:
-                    # Midnight-crossing window: [start, 24:00) U [00:00, end)
-                    matched: bool = local_time >= window.start or local_time < window.end
-                if matched:
-                    return interval_wh * float(period.price_per_unit) / 1000
-
-        if fallback_price is not None:
-            return interval_wh * float(fallback_price) / 1000
-
-    return 0.0
+    try:
+        rate = get_time_of_use_rate(rate_plan, interval_dt)
+    except ValueError as err:
+        _LOGGER.debug("No time-of-use rate for %s at %s: %s", rate_plan.code, interval_dt, err)
+        return 0.0
+    return interval_wh * float(rate.price_per_kwh) / 1000
 
 
 def _calculate_plan_cost(
@@ -373,7 +361,7 @@ def _calculate_cost_for_wh(
     if rate_plan is not None:
         # The library knows every tariff period for this plan; pick the one in
         # effect on the interval's date (superseded periods included).
-        interval_date = interval_dt.date()
+        interval_date = _utility_local_date(interval_dt)
         if get_rate_plan_history(rate_plan.code):
             plan_for_date: RatePlan | None = get_rate_plan_for_date(rate_plan.code, interval_date)
         else:

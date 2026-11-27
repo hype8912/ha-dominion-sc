@@ -42,11 +42,13 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import CONF_GAS_COST_MODE, COST_MODE_NONE, DOMAIN, clean_service_addr
 from .coordinator import (
@@ -55,6 +57,8 @@ from .coordinator import (
     DominionSCCoordinator,
     DominionSCData,
 )
+from .cost import _resolve_cost_config, _resolve_gas_cost_config
+from .current_rate import CurrentRate, resolve_current_rate
 
 # All data updates go through the shared coordinator; sensors do not need to
 # make independent API calls, so parallel updates provide no benefit.
@@ -212,6 +216,25 @@ GAS_COST_SENSOR = DominionSCBillingSensorDescription(
 )
 
 
+# Current-rate sensors — registered when a rate plan is selected. The value is
+# computed from the plan at read time (not stored), so the entity re-evaluates
+# every minute to catch time-of-use and season changes between polls.
+ELECTRIC_RATE_SENSOR = SensorEntityDescription(
+    key="current_electric_rate",
+    translation_key="current_electric_rate",
+    state_class=SensorStateClass.MEASUREMENT,
+    native_unit_of_measurement="USD/kWh",
+    suggested_display_precision=5,
+)
+GAS_RATE_SENSOR = SensorEntityDescription(
+    key="current_gas_rate",
+    translation_key="current_gas_rate",
+    state_class=SensorStateClass.MEASUREMENT,
+    native_unit_of_measurement="USD/therm",
+    suggested_display_precision=5,
+)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: DominionSCConfigEntry,
@@ -298,7 +321,14 @@ async def async_setup_entry(
             )
         )
 
-    async_add_entities(entities)
+    rate_entities: list[DominionSCRateSensor] = []
+    cost_mode, _, _ = _resolve_cost_config(entry.options)
+    if "ELECTRIC" in accounts_data and cost_mode != COST_MODE_NONE:
+        rate_entities.append(DominionSCRateSensor(coordinator, ELECTRIC_RATE_SENSOR, device, device_id, gas=False))
+    if "GAS" in accounts_data and gas_cost_mode != COST_MODE_NONE:
+        rate_entities.append(DominionSCRateSensor(coordinator, GAS_RATE_SENSOR, device, device_id, gas=True))
+
+    async_add_entities([*entities, *rate_entities])
 
 
 class DominionSCSensor(CoordinatorEntity[DominionSCCoordinator], SensorEntity):
@@ -383,3 +413,71 @@ class DominionSCSensor(CoordinatorEntity[DominionSCCoordinator], SensorEntity):
         if not isinstance(description, DominionSCBillingSensorDescription) or description.last_reset_fn is None:
             return None
         return description.last_reset_fn(self.coordinator.data)
+
+
+class DominionSCRateSensor(CoordinatorEntity[DominionSCCoordinator], SensorEntity):
+    """
+    The price per unit currently in effect for the selected rate plan.
+
+    Unlike the other sensors this one is derived rather than fetched: the plan
+    comes from the entry options, the tier from the coordinator's cycle usage,
+    and the time-of-use period / season from the clock. A per-minute timer
+    re-evaluates it so the state tracks period changes between polls.
+    """
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: DominionSCCoordinator,
+        description: SensorEntityDescription,
+        device: DeviceInfo,
+        device_id: str,
+        *,
+        gas: bool,
+    ) -> None:
+        """Initialize the rate sensor for electric (``gas=False``) or gas."""
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._gas = gas
+        self._attr_unique_id = f"{device_id}_{'GAS' if gas else 'ELECTRIC'}_{description.key}"
+        self._attr_device_info = device
+
+    def _current(self) -> CurrentRate | None:
+        options = self.coordinator.config_entry.options
+        now = dt_util.now()
+        if self._gas:
+            # Gas plans are flat; usage is irrelevant.
+            mode, plan = _resolve_gas_cost_config(options)
+            return resolve_current_rate(mode, 0.0, plan, now, None)
+        mode, fixed_rate, plan = _resolve_cost_config(options)
+        return resolve_current_rate(mode, fixed_rate, plan, now, self.coordinator.data.electric_cycle_kwh)
+
+    def _refresh_rate(self) -> None:
+        """
+        Recompute value and attributes together from a single clock reading.
+
+        Computing them in one place keeps the state and its ``period`` / ``tier``
+        attributes consistent at a TOU boundary.
+        """
+        current = self._current()
+        self._attr_native_value = None if current is None else current.price
+        self._attr_extra_state_attributes = None if current is None else current.attributes
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Pick up new cycle usage (tier) after each poll."""
+        self._refresh_rate()
+        super()._handle_coordinator_update()
+
+    async def async_added_to_hass(self) -> None:
+        """Compute the initial rate and re-evaluate it every minute."""
+        await super().async_added_to_hass()
+        self._refresh_rate()
+
+        @callback
+        def _tick(_now: datetime) -> None:
+            self._refresh_rate()
+            self.async_write_ha_state()
+
+        self.async_on_remove(async_track_time_change(self.hass, _tick, second=0))

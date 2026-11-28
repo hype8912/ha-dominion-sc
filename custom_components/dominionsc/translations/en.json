@@ -149,6 +149,15 @@
           "off_peak": "Off-peak",
           "super_off_peak": "Super off-peak"
         }
+      },
+      "data_through": {
+        "name": "Billing data through"
+      },
+      "gas_cycle_usage": {
+        "name": "Gas usage this billing cycle"
+      },
+      "current_electric_tier": {
+        "name": "Current electric usage tier"
       }
     }
   },

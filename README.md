@@ -171,16 +171,18 @@ These sensors are only created when Dominion's billing forecast is available for
 | **Last Polling** | UTC timestamp of the most recent coordinator poll | timestamp |
 | **Days remaining in billing cycle** | Whole days until the cycle's projected end date (0 on the last day). Updates just after local midnight | days |
 | **Forecast vs last year** | Forecasted cost minus Dominion's figure for the same period last year; positive means a higher bill. Unavailable when Dominion has no prior-year figure | USD |
+| **Billing data through** | Date through which Dominion's cost to date and usage run. It trails today by Dominion's data delay, which explains why cost to date lags. Disabled by default | date |
 
-### Electric usage sensor
+### Usage sensors
 
 | Sensor | Description | Unit |
 |--------|-------------|------|
 | **Electric usage this billing cycle** | kWh recorded since the current cycle started, summed from the integration's consumption statistics. Created for every electric account regardless of rate plan. Lags the meter by Dominion's data delay and is unavailable for multi-register (net-metered) accounts | kWh |
+| **Gas usage this billing cycle** | Cubic feet recorded since the current cycle started, summed from the integration's consumption statistics. Created for every gas account. Same lag as the electric sensor. Disabled by default | ft³ |
 
-> **Note:** The total is read back right after each poll sends its new hourly data to the recorder, which may not have saved that data yet. The sensor can therefore trail by one more 6-hour poll on top of Dominion's data delay. The gas cost sensor and the electric rate tier work the same way.
+> **Note:** Each total is read back right after each poll sends its new data to the recorder, which may not have saved that data yet. These sensors can therefore trail by one more 6-hour poll on top of Dominion's data delay. The gas cost sensor and the electric rate tier work the same way.
 
-> **Warning:** Don't add this sensor to the Energy dashboard. The integration already imports hourly electric consumption there, so adding this sensor as well counts your usage twice.
+> **Warning:** Don't add these sensors to the Energy dashboard. The integration already imports electric and gas consumption there, so adding these sensors as well counts your usage twice.
 
 ### Gas cost sensor
 
@@ -197,6 +199,7 @@ Created when a rate plan (or Fixed Rate) is selected; not created for "None".
 | **Current electric rate** | Price per kWh in effect now for your selected plan. Re-evaluated every minute, so time-of-use periods and the May–September season change are picked up between polls. Attributes show the plan, season, and tier or TOU period. | USD/kWh |
 | **Current gas rate** | Price per therm for your selected gas plan | USD/therm |
 | **Current electric rate period** | Time-of-use period in effect now: `on_peak`, `off_peak` or `super_off_peak`. Created only for Rates 5 and 7, and changes at the period boundary rather than at the next poll. The `price` attribute is the rate in force | enum |
+| **Current electric usage tier** | Usage tier in force now (for example `First 800 kWh`). Created only for Rates 1, 6 and 8. Attributes give `tier_upper_bound`, `cycle_usage` and `kwh_to_next_tier`. Disabled by default | text |
 
 For tiered plans (Rates 1, 6, 8) the tier comes from this billing cycle's consumption statistics, which lag the meter by Dominion's data delay. If no statistics exist yet, the first tier is shown and the `tier_usage_known` attribute is `false`. Multi-register (net-metered) accounts always show the first tier. Fixed charges are not included in the rate.
 

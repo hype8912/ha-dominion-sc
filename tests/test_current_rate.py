@@ -1,7 +1,7 @@
 """Tests for current_rate.resolve_current_rate and the rate sensors."""
 
 from datetime import datetime
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -20,7 +20,7 @@ from custom_components.dominionsc.const import (
     COST_MODE_RATE_32S,
     DOMAIN,
 )
-from custom_components.dominionsc.current_rate import resolve_current_rate
+from custom_components.dominionsc.current_rate import CurrentRate, resolve_current_rate
 from custom_components.dominionsc.rates import GAS_RATE_PLAN_REGISTRY, RATE_PLAN_REGISTRY
 from custom_components.dominionsc.sensor import DominionSCRateSensor, async_setup_entry
 
@@ -255,6 +255,18 @@ async def test_cycle_kwh_sums_change_in_kwh(hass: HomeAssistant) -> None:
     # No electric account, or no forecast (so no cycle start): nothing to sum.
     assert await coord._async_electric_cycle_kwh("123", ["GAS"], forecast) is None
     assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], None) is None
+    # Gas usage is summed in ft3, with no unit conversion.
+    gas_rows = {"dominionsc:123_gas_energy_consumption": [{"change": 12.0}, {"change": 3.5}]}
+    instance.async_add_executor_job = AsyncMock(return_value=gas_rows)
+    with (
+        patch("custom_components.dominionsc.coordinator.get_instance", return_value=instance),
+        patch(
+            "custom_components.dominionsc.coordinator._build_statistic_ids",
+            return_value=("dominionsc:123_gas_energy_consumption", "c", "n"),
+        ),
+    ):
+        assert await coord._async_gas_cycle_usage("123", ["GAS"], forecast) == pytest.approx(15.5)
+    assert await coord._async_gas_cycle_usage("123", ["ELECTRIC"], forecast) is None
 
 
 async def test_rate_sensor_updates_on_tick_and_poll(hass: HomeAssistant) -> None:
@@ -447,4 +459,93 @@ def test_period_sensor_reports_period_and_unknown() -> None:
     coord = _coord({CONF_COST_MODE: COST_MODE_FIXED, "fixed_rate": 0.2}, {"ELECTRIC": MagicMock()})
     sensor = DominionSCRatePeriodSensor(coord, ELECTRIC_PERIOD_SENSOR, MagicMock(), "dominionsc_x", gas=False)
     sensor._refresh_rate()
+    assert sensor.native_value is None
+
+
+# --- Tier 2 sensors: data through, gas cycle usage, usage tier ---
+
+
+def test_data_through_and_gas_usage_sensors() -> None:
+    from datetime import date
+
+    from custom_components.dominionsc.sensor import BILLING_SENSORS, GAS_CYCLE_USAGE_SENSOR, DominionSCSensor
+
+    coord = MagicMock()
+    coord.data = _forecast_data(current_date=date(2026, 11, 26))
+    coord.data.gas_cycle_usage = 42.0
+    through = next(d for d in BILLING_SENSORS if d.key == "data_through")
+    assert DominionSCSensor(coord, through, "billing", MagicMock(), "dominionsc_x").native_value == date(2026, 11, 26)
+    gas = DominionSCSensor(coord, GAS_CYCLE_USAGE_SENSOR, "billing", MagicMock(), "dominionsc_x")
+    assert gas.native_value == pytest.approx(42.0)
+    assert gas.last_reset is not None
+    coord.data.forecast = None
+    assert through.value_fn(coord.data) is None
+
+
+async def test_setup_registers_gas_usage_and_tier_sensors(hass: HomeAssistant) -> None:
+    cases = (
+        (COST_MODE_RATE_8, {"GAS": MagicMock()}, True),
+        (COST_MODE_RATE_5, {"ELECTRIC": MagicMock()}, False),
+        (COST_MODE_NONE, {"ELECTRIC": MagicMock()}, False),
+    )
+    for mode, accounts, gas_usage in cases:
+        options = {CONF_COST_MODE: mode, CONF_GAS_COST_MODE: COST_MODE_NONE}
+        entry = MockConfigEntry(domain=DOMAIN, data={}, options=options)
+        entry.add_to_hass(hass)
+        entry.runtime_data = _coord(options, accounts)
+        add = MagicMock()
+        await async_setup_entry(hass, entry, add)
+        keys = {e.entity_description.key for e in add.call_args[0][0]}
+        assert ("gas_cycle_usage" in keys) is gas_usage
+        assert "current_electric_tier" not in keys
+    # Rate 8 with an electric account gets the tier sensor.
+    options = {CONF_COST_MODE: COST_MODE_RATE_8, CONF_GAS_COST_MODE: COST_MODE_NONE}
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=options)
+    entry.add_to_hass(hass)
+    entry.runtime_data = _coord(options, {"ELECTRIC": MagicMock()})
+    add = MagicMock()
+    await async_setup_entry(hass, entry, add)
+    assert "current_electric_tier" in {e.entity_description.key for e in add.call_args[0][0]}
+
+
+def test_tier_sensor_reports_tier_and_headroom() -> None:
+    from custom_components.dominionsc.sensor import ELECTRIC_TIER_SENSOR, DominionSCRateTierSensor
+
+    coord = _coord({CONF_COST_MODE: COST_MODE_RATE_8}, {"ELECTRIC": MagicMock()})
+    sensor = DominionSCRateTierSensor(coord, ELECTRIC_TIER_SENSOR, MagicMock(), "dominionsc_x", gas=False)
+
+    def quote(attrs: dict) -> CurrentRate:
+        return CurrentRate(0.1, attrs)
+
+    with patch.object(
+        sensor,
+        "_current",
+        return_value=quote({"tier": "First 800 kWh", "tier_upper_bound": 800.0, "tier_usage_known": True, "cycle_usage": 300.0}),
+    ):
+        sensor._refresh_rate()
+    assert sensor.native_value == "First 800 kWh"
+    assert sensor.extra_state_attributes == {
+        "tier_upper_bound": 800.0,
+        "tier_usage_known": True,
+        "cycle_usage": 300.0,
+        "kwh_to_next_tier": 500.0,
+    }
+    # Usage unknown, or an unbounded top tier: no headroom figure.
+    with patch.object(
+        sensor, "_current", return_value=quote({"tier": "Over 800 kWh", "tier_upper_bound": None, "tier_usage_known": False})
+    ):
+        sensor._refresh_rate()
+    assert sensor.native_value == "Over 800 kWh"
+    assert "kwh_to_next_tier" not in sensor.extra_state_attributes
+    # Over the ceiling never goes negative.
+    with patch.object(sensor, "_current", return_value=quote({"tier": "x", "tier_upper_bound": 800.0, "cycle_usage": 900.0})):
+        sensor._refresh_rate()
+    assert sensor.extra_state_attributes["kwh_to_next_tier"] == 0.0
+    # A flat plan has no tier, and no quote means unknown.
+    with patch.object(sensor, "_current", return_value=quote({"plan": "Flat"})):
+        sensor._refresh_rate()
+    assert sensor.native_value is None
+    assert sensor.extra_state_attributes is None
+    with patch.object(sensor, "_current", return_value=None):
+        sensor._refresh_rate()
     assert sensor.native_value is None

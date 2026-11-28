@@ -42,6 +42,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -49,7 +50,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfTime
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfTime, UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -61,8 +62,11 @@ from homeassistant.util import dt as dt_util
 from .const import (
     CONF_GAS_COST_MODE,
     COST_MODE_NONE,
+    COST_MODE_RATE_1,
     COST_MODE_RATE_5,
+    COST_MODE_RATE_6,
     COST_MODE_RATE_7,
+    COST_MODE_RATE_8,
     DOMAIN,
     clean_service_addr,
 )
@@ -81,6 +85,8 @@ PARALLEL_UPDATES = 0
 
 # Rate plans that price by time-of-use period.
 TOU_COST_MODES = frozenset({COST_MODE_RATE_5, COST_MODE_RATE_7})
+# Rate plans that price by cumulative usage tier.
+TIERED_COST_MODES = frozenset({COST_MODE_RATE_1, COST_MODE_RATE_6, COST_MODE_RATE_8})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -255,6 +261,16 @@ BILLING_SENSORS: tuple[DominionSCBillingSensorDescription, ...] = (
         value_fn=lambda data: data.last_updated,
     ),
     DominionSCBillingSensorDescription(
+        key="data_through",
+        translation_key="data_through",
+        device_class=SensorDeviceClass.DATE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,  # Hidden by default; enable if needed
+        # The date Dominion's cost-to-date and usage run through. It trails today
+        # by the API's data delay, which explains why cost to date lags reality.
+        value_fn=lambda data: data.forecast.current_date if data.forecast else None,
+    ),
+    DominionSCBillingSensorDescription(
         key="days_remaining",
         translation_key="days_remaining",
         device_class=SensorDeviceClass.DURATION,
@@ -296,6 +312,22 @@ ELECTRIC_CYCLE_USAGE_SENSOR = DominionSCBillingSensorDescription(
     last_reset_fn=_cycle_start,
 )
 
+# Gas usage so far this billing cycle -- registered when the service address has a
+# GAS account. Same source and caveats as the electric sensor above, and likewise
+# not meant for the Energy dashboard.
+GAS_CYCLE_USAGE_SENSOR = DominionSCBillingSensorDescription(
+    key="gas_cycle_usage",
+    translation_key="gas_cycle_usage",
+    device_class=SensorDeviceClass.GAS,
+    entity_category=EntityCategory.DIAGNOSTIC,
+    entity_registry_enabled_default=False,  # Hidden by default; enable if needed
+    native_unit_of_measurement=UnitOfVolume.CUBIC_FEET,
+    state_class=SensorStateClass.TOTAL,
+    suggested_display_precision=1,
+    value_fn=lambda data: data.gas_cycle_usage,
+    last_reset_fn=_cycle_start,
+)
+
 
 # Gas cost sensor — registered only when gas cost statistics are being written.
 GAS_COST_SENSOR = DominionSCBillingSensorDescription(
@@ -328,6 +360,13 @@ ELECTRIC_PERIOD_SENSOR = SensorEntityDescription(
     translation_key="current_electric_period",
     device_class=SensorDeviceClass.ENUM,
     options=["on_peak", "off_peak", "super_off_peak"],
+)
+# Usage tier in force -- tiered plans (Rates 1, 6 and 8) only. The state is the
+# library's tier name; the attributes carry the tier's ceiling and the kWh left.
+ELECTRIC_TIER_SENSOR = SensorEntityDescription(
+    key="current_electric_tier",
+    translation_key="current_electric_tier",
+    entity_registry_enabled_default=False,  # Hidden by default; enable if needed
 )
 GAS_RATE_SENSOR = SensorEntityDescription(
     key="current_gas_rate",
@@ -419,6 +458,18 @@ async def async_setup_entry(
             )
         )
 
+    # Gas usage this cycle: any gas plan, since it only needs the statistics.
+    if "GAS" in accounts_data:
+        entities.append(
+            DominionSCSensor(
+                coordinator,
+                GAS_CYCLE_USAGE_SENSOR,
+                "billing",
+                device,
+                device_id,
+            )
+        )
+
     # Register gas cost sensor when the user has a GAS account and has chosen a
     # gas rate plan. The sensor returns None (unavailable) until the first gas
     # cost statistics are committed to the recorder — registering it based on
@@ -440,6 +491,8 @@ async def async_setup_entry(
     cost_mode, _, _ = _resolve_cost_config(entry.options)
     if "ELECTRIC" in accounts_data and cost_mode != COST_MODE_NONE:
         rate_entities.append(DominionSCRateSensor(coordinator, ELECTRIC_RATE_SENSOR, device, device_id, gas=False))
+        if cost_mode in TIERED_COST_MODES:
+            rate_entities.append(DominionSCRateTierSensor(coordinator, ELECTRIC_TIER_SENSOR, device, device_id, gas=False))
         if cost_mode in TOU_COST_MODES:
             rate_entities.append(DominionSCRatePeriodSensor(coordinator, ELECTRIC_PERIOD_SENSOR, device, device_id, gas=False))
     if "GAS" in accounts_data and gas_cost_mode != COST_MODE_NONE:
@@ -631,3 +684,27 @@ class DominionSCRatePeriodSensor(DominionSCRateSensor):
             period = None
         self._attr_native_value = period
         self._attr_extra_state_attributes = None if current is None else {"price": current.price}
+
+
+class DominionSCRateTierSensor(DominionSCRateSensor):
+    """
+    The usage tier currently in force (for example ``First 800 kWh``).
+
+    Re-evaluated on the rate sensor's clock tick, so a season change that moves
+    the tier boundaries shows up at once. The state is ``None`` (unknown) for a
+    plan with no tier; ``kwh_to_next_tier`` is only reported once the cycle usage
+    is known and the tier has a ceiling.
+    """
+
+    def _refresh_rate(self) -> None:
+        """Recompute the tier and its headroom from the same quote the rate sensor uses."""
+        current = self._current()
+        attrs = {} if current is None else current.attributes
+        self._attr_native_value = attrs.get("tier")
+        extra: dict[str, Any] = {}
+        if attrs.get("tier") is not None:
+            extra = {key: attrs[key] for key in ("tier_upper_bound", "tier_usage_known", "cycle_usage") if key in attrs}
+            bound, used = attrs.get("tier_upper_bound"), attrs.get("cycle_usage")
+            if bound is not None and used is not None:
+                extra["kwh_to_next_tier"] = round(max(bound - used, 0.0), 3)
+        self._attr_extra_state_attributes = extra or None

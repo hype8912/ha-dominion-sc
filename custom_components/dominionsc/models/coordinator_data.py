@@ -36,6 +36,8 @@ class DominionSCData:
                                 unavailable. Exposed as the cycle-usage sensor and
                                 selects the tier for tiered plans; lags the meter
                                 by the API's data delay.
+        gas_cycle_usage:        Gas usage (ft³) recorded in statistics since the
+                                current billing cycle started, or ``None``.
 
     """
 
@@ -45,3 +47,4 @@ class DominionSCData:
     last_updated: datetime
     gas_cost_to_date: float | None = None
     electric_cycle_kwh: float | None = None
+    gas_cycle_usage: float | None = None

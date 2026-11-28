@@ -311,6 +311,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                     gas_cost_to_date = last_gas_cost[gas_cost_id][0].get("sum")
 
         electric_cycle_kwh = await self._async_electric_cycle_kwh(canonical_addr, accounts, forecast)
+        gas_cycle_usage = await self._async_gas_cycle_usage(canonical_addr, accounts, forecast)
 
         # Return combined struct with accounts and shared data
         return DominionSCData(
@@ -320,6 +321,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             last_updated=dt_util.utcnow(),
             gas_cost_to_date=gas_cost_to_date,
             electric_cycle_kwh=electric_cycle_kwh,
+            gas_cycle_usage=gas_cycle_usage,
         )
 
     async def _async_electric_cycle_kwh(
@@ -329,20 +331,45 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         forecast: Forecast | None,
     ) -> float | None:
         """
-        Sum electric consumption statistics since the billing cycle started.
+        Sum electric consumption statistics since the billing cycle started, in kWh.
 
         Feeds both the ``electric_cycle_usage`` sensor (any plan) and tier
-        selection for tiered plans. Reads the legacy (sole-register) statistic
-        id; for multi-register installs, or when no statistics exist yet,
-        returns ``None``.
+        selection for tiered plans. Electric consumption statistics are stored in
+        Wh. See :meth:`_async_cycle_usage` for the caveats.
+        """
+        total = await self._async_cycle_usage(service_addr, "ELECTRIC", accounts, forecast)
+        return None if total is None else total / 1000.0
+
+    async def _async_gas_cycle_usage(
+        self,
+        service_addr: str,
+        accounts: list[str],
+        forecast: Forecast | None,
+    ) -> float | None:
+        """Sum gas consumption statistics (stored in ft³) since the billing cycle started."""
+        return await self._async_cycle_usage(service_addr, "GAS", accounts, forecast)
+
+    async def _async_cycle_usage(
+        self,
+        service_addr: str,
+        account: str,
+        accounts: list[str],
+        forecast: Forecast | None,
+    ) -> float | None:
+        """
+        Sum an account's consumption statistics since the billing cycle started.
+
+        The total is in the statistic's own unit. Reads the legacy (sole-register)
+        statistic id; for multi-register installs, or when no statistics exist
+        yet, returns ``None``.
 
         Rows imported earlier in this same poll are queued for the recorder and
         may not be saved yet, so the total can trail by one poll on top of the
         API's data delay. ``gas_cost_to_date`` has the same lag.
         """
-        if "ELECTRIC" not in accounts or forecast is None:
+        if account not in accounts or forecast is None:
             return None
-        consumption_id, _, _ = _build_statistic_ids(service_addr, "ELECTRIC")
+        consumption_id, _, _ = _build_statistic_ids(service_addr, account)
         cycle_start = dt_util.start_of_local_day(forecast.start_date)
         rows = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period,
@@ -357,8 +384,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         series = rows.get(consumption_id)
         if not series:
             return None
-        # Electric consumption statistics are stored in Wh.
-        return sum(row.get("change") or 0.0 for row in series) / 1000.0
+        return sum(row.get("change") or 0.0 for row in series)
 
     def _push_cost_statistics(
         self,

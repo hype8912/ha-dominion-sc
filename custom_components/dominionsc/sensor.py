@@ -24,6 +24,14 @@ Sensor types
     - ``start_date``:      Billing cycle start (disabled by default in UI).
     - ``end_date``:        Billing cycle end (disabled by default in UI).
     - ``last_updated``:    Timestamp of the coordinator's most recent poll.
+    - ``days_remaining``:  Whole days until the billing cycle ends.
+    - ``forecast_vs_typical``: Forecast minus last year's cost for the same period.
+
+**Usage sensor** (one per service address with an ELECTRIC account)
+    - ``electric_cycle_usage``: kWh recorded in statistics this billing cycle.
+
+**Time-of-use period sensor** (Rates 5 and 7 only)
+    - ``current_electric_period``: on_peak / off_peak / super_off_peak right now.
 
 All sensors are ``EntityCategory.DIAGNOSTIC`` so they appear in the
 Diagnostics section rather than cluttering the main device page.
@@ -41,7 +49,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -50,7 +58,14 @@ from homeassistant.helpers.typing import StateType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_GAS_COST_MODE, COST_MODE_NONE, DOMAIN, clean_service_addr
+from .const import (
+    CONF_GAS_COST_MODE,
+    COST_MODE_NONE,
+    COST_MODE_RATE_5,
+    COST_MODE_RATE_7,
+    DOMAIN,
+    clean_service_addr,
+)
 from .coordinator import (
     DominionSCAccountData,
     DominionSCConfigEntry,
@@ -63,6 +78,9 @@ from .current_rate import CurrentRate, resolve_current_rate
 # All data updates go through the shared coordinator; sensors do not need to
 # make independent API calls, so parallel updates provide no benefit.
 PARALLEL_UPDATES = 0
+
+# Rate plans that price by time-of-use period.
+TOU_COST_MODES = frozenset({COST_MODE_RATE_5, COST_MODE_RATE_7})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -105,6 +123,43 @@ class DominionSCBillingSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[DominionSCData], str | float | date | datetime | None]
     last_reset_fn: Callable[[DominionSCData], datetime | None] | None = None
+    # True for values that depend on the calendar date (e.g. days remaining), so
+    # the entity re-evaluates just after local midnight instead of waiting for
+    # the next 6-hour poll.
+    refresh_daily: bool = False
+
+
+def _days_remaining(data: DominionSCData) -> int | None:
+    """
+    Whole days from today (local) until the billing cycle's last day.
+
+    Zero on the last day, and never negative: ``end_date`` is Dominion's
+    projected end, so the cycle can briefly outlive it before the next poll
+    brings the new cycle.
+    """
+    if data.forecast is None:
+        return None
+    return max((data.forecast.end_date - dt_util.now().date()).days, 0)
+
+
+def _forecast_vs_typical(data: DominionSCData) -> float | None:
+    """
+    Projected cycle cost minus last year's cost for the same period.
+
+    ``None`` when Dominion has no prior-year figure (``typical_cost`` is
+    ``None``), so the sensor is unavailable rather than misleadingly zero.
+    """
+    forecast = data.forecast
+    if forecast is None or forecast.typical_cost is None:
+        return None
+    return round(forecast.forecasted_cost - forecast.typical_cost, 2)
+
+
+def _cycle_start(data: DominionSCData) -> datetime | None:
+    """Return local midnight at the start of the billing cycle, or ``None``."""
+    if data.forecast is None:
+        return None
+    return dt_util.start_of_local_day(data.forecast.start_date)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +254,46 @@ BILLING_SENSORS: tuple[DominionSCBillingSensorDescription, ...] = (
         # UTC timestamp set by the coordinator after each successful poll.
         value_fn=lambda data: data.last_updated,
     ),
+    DominionSCBillingSensorDescription(
+        key="days_remaining",
+        translation_key="days_remaining",
+        device_class=SensorDeviceClass.DURATION,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        native_unit_of_measurement=UnitOfTime.DAYS,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=_days_remaining,
+        refresh_daily=True,
+    ),
+    DominionSCBillingSensorDescription(
+        key="forecast_vs_typical",
+        translation_key="forecast_vs_typical",
+        device_class=SensorDeviceClass.MONETARY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        native_unit_of_measurement="USD",
+        # No state_class: MONETARY only allows None or TOTAL, and a signed
+        # difference of two projections is neither a running total nor reset.
+        suggested_display_precision=2,
+        value_fn=_forecast_vs_typical,
+    ),
+)
+
+# Electric usage so far this billing cycle -- registered when the service address
+# has an ELECTRIC account. Read from the recorder statistics, so it lags the
+# meter by Dominion's data delay, and is unavailable for multi-register
+# (net-metered) accounts. It can trail by one more poll, because rows imported in
+# the current poll may not be saved yet. Not meant for the Energy dashboard: the
+# hourly consumption statistics already feed it, so adding this would count usage
+# twice.
+ELECTRIC_CYCLE_USAGE_SENSOR = DominionSCBillingSensorDescription(
+    key="electric_cycle_usage",
+    translation_key="electric_cycle_usage",
+    device_class=SensorDeviceClass.ENERGY,
+    entity_category=EntityCategory.DIAGNOSTIC,
+    native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+    state_class=SensorStateClass.TOTAL,
+    suggested_display_precision=1,
+    value_fn=lambda data: data.electric_cycle_kwh,
+    last_reset_fn=_cycle_start,
 )
 
 
@@ -225,6 +320,14 @@ ELECTRIC_RATE_SENSOR = SensorEntityDescription(
     state_class=SensorStateClass.MEASUREMENT,
     native_unit_of_measurement="USD/kWh",
     suggested_display_precision=5,
+)
+# Time-of-use period in effect -- Rates 5 and 7 only. The options mirror the
+# ``TimeOfUsePeriod.name`` values in the library's Rate 5 / Rate 7 plans.
+ELECTRIC_PERIOD_SENSOR = SensorEntityDescription(
+    key="current_electric_period",
+    translation_key="current_electric_period",
+    device_class=SensorDeviceClass.ENUM,
+    options=["on_peak", "off_peak", "super_off_peak"],
 )
 GAS_RATE_SENSOR = SensorEntityDescription(
     key="current_gas_rate",
@@ -304,6 +407,18 @@ async def async_setup_entry(
             for sensor in BILLING_SENSORS
         )
 
+    # Electric usage this cycle: any plan, since it only needs the statistics.
+    if "ELECTRIC" in accounts_data:
+        entities.append(
+            DominionSCSensor(
+                coordinator,
+                ELECTRIC_CYCLE_USAGE_SENSOR,
+                "billing",
+                device,
+                device_id,
+            )
+        )
+
     # Register gas cost sensor when the user has a GAS account and has chosen a
     # gas rate plan. The sensor returns None (unavailable) until the first gas
     # cost statistics are committed to the recorder — registering it based on
@@ -325,6 +440,8 @@ async def async_setup_entry(
     cost_mode, _, _ = _resolve_cost_config(entry.options)
     if "ELECTRIC" in accounts_data and cost_mode != COST_MODE_NONE:
         rate_entities.append(DominionSCRateSensor(coordinator, ELECTRIC_RATE_SENSOR, device, device_id, gas=False))
+        if cost_mode in TOU_COST_MODES:
+            rate_entities.append(DominionSCRatePeriodSensor(coordinator, ELECTRIC_PERIOD_SENSOR, device, device_id, gas=False))
     if "GAS" in accounts_data and gas_cost_mode != COST_MODE_NONE:
         rate_entities.append(DominionSCRateSensor(coordinator, GAS_RATE_SENSOR, device, device_id, gas=True))
 
@@ -377,6 +494,18 @@ class DominionSCSensor(CoordinatorEntity[DominionSCCoordinator], SensorEntity):
         # display name reads e.g. "Electric last changed" or "Gas last changed".
         self._attr_translation_placeholders = {"account": account.title()}
         self.account = account
+
+    async def async_added_to_hass(self) -> None:
+        """Re-evaluate date-dependent sensors just after local midnight."""
+        await super().async_added_to_hass()
+        description = self.entity_description
+        if isinstance(description, DominionSCBillingSensorDescription) and description.refresh_daily:
+
+            @callback
+            def _tick(_now: datetime) -> None:
+                self.async_write_ha_state()
+
+            self.async_on_remove(async_track_time_change(self.hass, _tick, hour=0, minute=0, second=5))
 
     @property
     def native_value(self) -> StateType | date | datetime:
@@ -481,3 +610,24 @@ class DominionSCRateSensor(CoordinatorEntity[DominionSCCoordinator], SensorEntit
             self.async_write_ha_state()
 
         self.async_on_remove(async_track_time_change(self.hass, _tick, second=0))
+
+
+class DominionSCRatePeriodSensor(DominionSCRateSensor):
+    """
+    The time-of-use period currently in effect (``on_peak`` and so on).
+
+    Shares the rate sensor's clock-driven refresh, so the state changes at the
+    TOU boundary rather than at the next poll. The state is ``None`` (unknown)
+    when the plan has no period at this moment.
+    """
+
+    def _refresh_rate(self) -> None:
+        """Recompute the period from the same quote the rate sensor uses."""
+        current = self._current()
+        period = None if current is None else current.attributes.get("period")
+        # HA rejects an ENUM state outside ``options``; a period name the library
+        # adds later reports unknown instead of failing every minute.
+        if period not in (self.entity_description.options or ()):
+            period = None
+        self._attr_native_value = period
+        self._attr_extra_state_attributes = None if current is None else {"price": current.price}

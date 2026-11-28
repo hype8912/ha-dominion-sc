@@ -33,8 +33,9 @@ class DominionSCData:
         gas_cost_to_date:       Running gas cost from statistics, or ``None``.
         electric_cycle_kwh:     kWh of electric usage recorded in statistics since
                                 the current billing cycle started, or ``None`` when
-                                unavailable. Selects the tier for the current-rate
-                                sensor; lags the meter by the API's data delay.
+                                unavailable. Exposed as the cycle-usage sensor and
+                                selects the tier for tiered plans; lags the meter
+                                by the API's data delay.
 
     """
 

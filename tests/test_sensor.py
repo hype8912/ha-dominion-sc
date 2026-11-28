@@ -29,6 +29,8 @@ _EXPECTED_BILLING_KEYS = {
     "start_date",
     "end_date",
     "last_updated",
+    "days_remaining",
+    "forecast_vs_typical",
 }
 _EXPECTED_ACCOUNT_KEY = "last_changed"
 
@@ -52,7 +54,7 @@ def mock_coordinator() -> MagicMock:
 
 
 async def test_async_setup_entry_with_forecast(hass: HomeAssistant, mock_coordinator: MagicMock) -> None:
-    """1 account sensor + 6 billing sensors = 7 entities registered."""
+    """1 account sensor + 8 billing sensors = 9 entities registered."""
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
     entry.runtime_data = mock_coordinator
@@ -62,8 +64,8 @@ async def test_async_setup_entry_with_forecast(hass: HomeAssistant, mock_coordin
 
     mock_add.assert_called_once()
     entities = mock_add.call_args[0][0]
-    # Exact count: 1 account sensor x 1 account + 6 billing sensors = 7
-    assert len(entities) == 7
+    # Exact count: 1 account sensor x 1 account + 8 billing sensors = 9
+    assert len(entities) == 9
     keys = [s.entity_description.key for s in entities]
     assert _EXPECTED_ACCOUNT_KEY in keys
     for billing_key in _EXPECTED_BILLING_KEYS:

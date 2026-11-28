@@ -74,7 +74,6 @@ from dominionsc import (
     RatePlan,
     create_cookie_jar,
     estimate_billing_cycles,
-    rate_at,
 )
 from dominionsc.exceptions import ApiException, CannotConnect, InvalidAuth, MfaChallenge
 from dominionsc.models.register_reads import RegisterReads
@@ -332,17 +331,16 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         """
         Sum electric consumption statistics since the billing cycle started.
 
-        Used only to pick the active tier for tiered plans, so it is skipped
-        for other plans. Reads the legacy (sole-register) statistic id; for
-        multi-register installs, or when no statistics exist yet, returns
-        ``None`` and the sensor reports the first tier.
+        Feeds both the ``electric_cycle_usage`` sensor (any plan) and tier
+        selection for tiered plans. Reads the legacy (sole-register) statistic
+        id; for multi-register installs, or when no statistics exist yet,
+        returns ``None``.
+
+        Rows imported earlier in this same poll are queued for the recorder and
+        may not be saved yet, so the total can trail by one poll on top of the
+        API's data delay. ``gas_cost_to_date`` has the same lag.
         """
-        _, _, rate_plan = _resolve_cost_config(self.config_entry.options)
-        if "ELECTRIC" not in accounts or forecast is None or rate_plan is None:
-            return None
-        # Only a tiered plan's quote depends on cycle-to-date usage.
-        quote = rate_at(rate_plan, dt_util.now())
-        if quote is None or quote.tier is None:
+        if "ELECTRIC" not in accounts or forecast is None:
             return None
         consumption_id, _, _ = _build_statistic_ids(service_addr, "ELECTRIC")
         cycle_start = dt_util.start_of_local_day(forecast.start_date)

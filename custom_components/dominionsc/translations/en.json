@@ -132,6 +132,23 @@
       },
       "current_gas_rate": {
         "name": "Current gas rate"
+      },
+      "days_remaining": {
+        "name": "Days remaining in billing cycle"
+      },
+      "forecast_vs_typical": {
+        "name": "Forecast vs last year"
+      },
+      "electric_cycle_usage": {
+        "name": "Electric usage this billing cycle"
+      },
+      "current_electric_period": {
+        "name": "Current electric rate period",
+        "state": {
+          "on_peak": "On-peak",
+          "off_peak": "Off-peak",
+          "super_off_peak": "Super off-peak"
+        }
       }
     }
   },

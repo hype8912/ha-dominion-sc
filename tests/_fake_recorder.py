@@ -16,7 +16,7 @@ accumulated rows, exactly as they'd appear in Developer Tools -> Statistics.
 
 from collections.abc import Iterable
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
@@ -92,7 +92,7 @@ class FakeStatisticsStore:
                 # ``end_time=None`` means "no upper bound" in the real recorder
                 # API, which the recalculation relies on to re-sum every row
                 # through the end of recorded data.
-                if start_time <= r["start"] and (end_time is None or r["start"] < end_time)
+                if _aware(start_time) <= _aware(r["start"]) and (end_time is None or _aware(r["start"]) < _aware(end_time))
             ]
         return result
 
@@ -137,3 +137,12 @@ def patched_recorder(store: FakeStatisticsStore):
         ),
     ):
         yield store
+
+
+def _aware(value: datetime) -> datetime:
+    """Treat a naive datetime as UTC so naive and aware values compare.
+
+    Scenario tests that stub the timezone mix naive and aware datetimes; the
+    real recorder only ever uses aware ones.
+    """
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)

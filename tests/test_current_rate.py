@@ -240,10 +240,21 @@ async def test_cycle_kwh_sums_change_in_kwh(hass: HomeAssistant) -> None:
         assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], forecast) == pytest.approx(2.0)
         instance.async_add_executor_job = AsyncMock(return_value={})
         assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], forecast) is None
-    # Non-tiered plan: no query at all.
+    # Non-tiered plans are summed too: the usage sensor needs it on every plan.
     entry2 = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_COST_MODE: COST_MODE_RATE_5})
     coord.config_entry = entry2
-    assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], forecast) is None
+    instance.async_add_executor_job = AsyncMock(return_value=rows)
+    with (
+        patch("custom_components.dominionsc.coordinator.get_instance", return_value=instance),
+        patch(
+            "custom_components.dominionsc.coordinator._build_statistic_ids",
+            return_value=("dominionsc:123_electric_energy_consumption", "c", "n"),
+        ),
+    ):
+        assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], forecast) == pytest.approx(2.0)
+    # No electric account, or no forecast (so no cycle start): nothing to sum.
+    assert await coord._async_electric_cycle_kwh("123", ["GAS"], forecast) is None
+    assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], None) is None
 
 
 async def test_rate_sensor_updates_on_tick_and_poll(hass: HomeAssistant) -> None:
@@ -282,3 +293,158 @@ def test_gas_rate_sensor_reports_per_therm_price() -> None:
     sensor._refresh_rate()
     assert sensor.native_value == pytest.approx(2.04149)
     assert sensor.extra_state_attributes["plan_code"] == COST_MODE_RATE_32S
+
+
+# --- Tier 1 sensors: cycle usage, days remaining, forecast delta, TOU period ---
+
+
+def _forecast_data(**forecast_kwargs: object) -> MagicMock:
+    from datetime import date
+
+    data = MagicMock()
+    defaults = {
+        "start_date": date(2026, 11, 1),
+        "end_date": date(2026, 12, 1),
+        "forecasted_cost": 120.0,
+        "typical_cost": 100.0,
+    }
+    data.forecast = MagicMock(**{**defaults, **forecast_kwargs})
+    data.electric_cycle_kwh = 321.5
+    return data
+
+
+def test_days_remaining_counts_to_end_date_and_clamps() -> None:
+    from datetime import datetime
+    from unittest.mock import patch
+
+    from custom_components.dominionsc.sensor import _days_remaining
+
+    data = _forecast_data()
+    with patch("custom_components.dominionsc.sensor.dt_util.now", return_value=datetime(2026, 11, 27, 9, tzinfo=_TZ)):
+        assert _days_remaining(data) == 4
+    with patch("custom_components.dominionsc.sensor.dt_util.now", return_value=datetime(2026, 12, 1, 9, tzinfo=_TZ)):
+        assert _days_remaining(data) == 0
+    # Past the projected end before the next poll brings the new cycle: never negative.
+    with patch("custom_components.dominionsc.sensor.dt_util.now", return_value=datetime(2026, 12, 3, 9, tzinfo=_TZ)):
+        assert _days_remaining(data) == 0
+    data.forecast = None
+    assert _days_remaining(data) is None
+
+
+def test_forecast_vs_typical_delta_and_missing_baseline() -> None:
+    from custom_components.dominionsc.sensor import _forecast_vs_typical
+
+    assert _forecast_vs_typical(_forecast_data()) == pytest.approx(20.0)
+    assert _forecast_vs_typical(_forecast_data(forecasted_cost=80.0)) == pytest.approx(-20.0)
+    # No prior-year figure from Dominion -> unavailable, not a misleading zero.
+    assert _forecast_vs_typical(_forecast_data(typical_cost=None)) is None
+    no_forecast = MagicMock()
+    no_forecast.forecast = None
+    assert _forecast_vs_typical(no_forecast) is None
+
+
+def test_cycle_usage_sensor_value_and_last_reset() -> None:
+    from custom_components.dominionsc.sensor import ELECTRIC_CYCLE_USAGE_SENSOR, DominionSCSensor
+
+    coord = MagicMock()
+    coord.data = _forecast_data()
+    sensor = DominionSCSensor(coord, ELECTRIC_CYCLE_USAGE_SENSOR, "billing", MagicMock(), "dominionsc_x")
+    assert sensor.native_value == pytest.approx(321.5)
+    reset = sensor.last_reset
+    assert reset is not None
+    assert reset.tzinfo is not None
+    assert (reset.year, reset.month, reset.day, reset.hour) == (2026, 11, 1, 0)
+    coord.data.forecast = None
+    assert sensor.last_reset is None
+
+
+async def test_setup_registers_cycle_usage_for_electric_only(hass: HomeAssistant) -> None:
+    options = {CONF_COST_MODE: COST_MODE_NONE, CONF_GAS_COST_MODE: COST_MODE_NONE}
+    for accounts, expected in (({"ELECTRIC": MagicMock()}, True), ({"GAS": MagicMock()}, False)):
+        entry = MockConfigEntry(domain=DOMAIN, data={}, options=options)
+        entry.add_to_hass(hass)
+        entry.runtime_data = _coord(options, accounts)
+        add = MagicMock()
+        await async_setup_entry(hass, entry, add)
+        keys = {e.entity_description.key for e in add.call_args[0][0]}
+        assert ("electric_cycle_usage" in keys) is expected
+
+
+async def test_days_remaining_sensor_refreshes_after_midnight(hass: HomeAssistant) -> None:
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from custom_components.dominionsc.sensor import BILLING_SENSORS, DominionSCSensor
+
+    description = next(d for d in BILLING_SENSORS if d.key == "days_remaining")
+    coord = MagicMock()
+    coord.data = _forecast_data()
+    sensor = DominionSCSensor(coord, description, "billing", MagicMock(), "dominionsc_x")
+    sensor.hass = hass
+    sensor.entity_id = "sensor.test_days"
+    with patch.object(sensor, "async_write_ha_state") as write:
+        await sensor.async_added_to_hass()
+        write.reset_mock()
+        now = dt_util.now()
+        midnight = now.replace(hour=0, minute=0, second=5, microsecond=0) + timedelta(days=1)
+        async_fire_time_changed(hass, midnight)
+        await hass.async_block_till_done()
+        assert write.called
+
+    # A non-daily sensor registers no timer and does not blow up.
+    other = DominionSCSensor(
+        coord, next(d for d in BILLING_SENSORS if d.key == "cost_to_date"), "billing", MagicMock(), "dominionsc_x"
+    )
+    other.hass = hass
+    other.entity_id = "sensor.test_cost"
+    await other.async_added_to_hass()
+
+
+async def test_setup_registers_period_sensor_for_tou_plans_only(hass: HomeAssistant) -> None:
+    from custom_components.dominionsc.const import COST_MODE_RATE_7
+    from custom_components.dominionsc.sensor import DominionSCRatePeriodSensor
+
+    for mode, expected in ((COST_MODE_RATE_5, True), (COST_MODE_RATE_7, True), (COST_MODE_RATE_8, False)):
+        options = {CONF_COST_MODE: mode, CONF_GAS_COST_MODE: COST_MODE_NONE}
+        entry = MockConfigEntry(domain=DOMAIN, data={}, options=options)
+        entry.add_to_hass(hass)
+        entry.runtime_data = _coord(options, {"ELECTRIC": MagicMock()})
+        add = MagicMock()
+        await async_setup_entry(hass, entry, add)
+        found = any(isinstance(e, DominionSCRatePeriodSensor) for e in add.call_args[0][0])
+        assert found is expected, mode
+
+
+def test_period_sensor_reports_period_and_unknown() -> None:
+    from datetime import datetime
+    from unittest.mock import patch
+
+    from custom_components.dominionsc.sensor import ELECTRIC_PERIOD_SENSOR, DominionSCRatePeriodSensor
+
+    coord = _coord({CONF_COST_MODE: COST_MODE_RATE_5}, {"ELECTRIC": MagicMock()})
+    sensor = DominionSCRatePeriodSensor(coord, ELECTRIC_PERIOD_SENSOR, MagicMock(), "dominionsc_x", gas=False)
+    # A summer weekday at 6pm local falls in the on-peak window of Rate 5.
+    with patch("custom_components.dominionsc.sensor.dt_util.now", return_value=datetime(2026, 7, 15, 18, 0, tzinfo=_TZ)):
+        sensor._refresh_rate()
+    assert sensor.native_value == "on_peak"
+    assert sensor.extra_state_attributes["price"] > 0
+    # A period name outside the enum options reports unknown rather than a
+    # state HA would reject.
+    from custom_components.dominionsc.current_rate import CurrentRate
+
+    with patch.object(sensor, "_current", return_value=CurrentRate(0.1, {"period": "shoulder"})):
+        sensor._refresh_rate()
+    assert sensor.native_value is None
+    assert sensor.extra_state_attributes == {"price": 0.1}
+    # Pre-tariff moment: no quote -> unknown state, no attributes.
+    with patch("custom_components.dominionsc.sensor.dt_util.now", return_value=datetime(1990, 1, 1, tzinfo=_TZ)):
+        sensor._refresh_rate()
+    assert sensor.native_value is None
+    assert sensor.extra_state_attributes is None
+    # Flat plan: a rate but no period -> unknown state.
+    coord = _coord({CONF_COST_MODE: COST_MODE_FIXED, "fixed_rate": 0.2}, {"ELECTRIC": MagicMock()})
+    sensor = DominionSCRatePeriodSensor(coord, ELECTRIC_PERIOD_SENSOR, MagicMock(), "dominionsc_x", gas=False)
+    sensor._refresh_rate()
+    assert sensor.native_value is None

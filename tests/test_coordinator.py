@@ -7,15 +7,14 @@ import them via the coordinator re-export so this file tests both paths.
 
 Organization:
   1. Pure helpers: statistic-ID construction and cost-config resolution
-  2. Pure helpers: billing-cycle gap, estimation and lookup
-  3. Coordinator lifecycle: initialization and _async_update_data
-  4. Statistics pipeline: _insert_statistics
-  5. Statistics pipeline: _backfill_statistics and _update_statistics
-  6. Statistics pipeline: _aggregate_hourly_data
-  7. Statistics pipeline: _process_and_insert_statistics and _push_cost_statistics
+  2. Coordinator lifecycle: initialization and _async_update_data
+  3. Statistics pipeline: _insert_statistics
+  4. Statistics pipeline: _backfill_statistics and _update_statistics
+  5. Statistics pipeline: _aggregate_hourly_data
+  6. Statistics pipeline: _process_and_insert_statistics and _push_cost_statistics
 
 Split out of this module when it passed 2,600 lines:
-  - ``test_cost.py``           cost calculation (tiered / TOU / flat, seasons)
+  - ``test_cost.py``           cost configuration and interval pricing
   - ``test_recalculation.py``  historic cost recalculation
   - ``conftest.py``            the ``entry`` and ``coordinator`` fixtures
   - ``_builders.py``           ``make_forecast`` / ``metadata`` builders
@@ -23,11 +22,10 @@ Split out of this module when it passed 2,600 lines:
 
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from dominionsc import RATE_8
+from dominionsc import RATE_8, MeterUnit, price_usage
 from dominionsc.exceptions import ApiException, CannotConnect, InvalidAuth, MfaChallenge
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
@@ -49,11 +47,7 @@ from custom_components.dominionsc.coordinator import (
     DominionSCCoordinator,
     DominionSCData,
     DominionSCStatisticMetadata,
-    _billing_cycle_get_gap,
     _build_statistic_ids,
-    _calculate_cost_for_wh,
-    _estimate_billing_cycles,
-    _find_billing_cycle_for_date,
     _resolve_cost_config,
 )
 
@@ -102,69 +96,7 @@ def test_resolve_cost_config_fixed() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Pure helpers: billing-cycle gap, estimation and lookup
-# ---------------------------------------------------------------------------
-
-
-def test_billing_gap_january() -> None:
-    assert _billing_cycle_get_gap(date(2025, 1, 1)) == 30
-
-
-def test_billing_gap_february() -> None:
-    assert _billing_cycle_get_gap(date(2025, 2, 1)) == 31
-
-
-def test_billing_gap_april_leap_vs_non_leap() -> None:
-    assert _billing_cycle_get_gap(date(2024, 4, 1)) == 31  # leap year
-    assert _billing_cycle_get_gap(date(2025, 4, 1)) == 30  # non-leap year
-
-
-def test_billing_gap_june_leap_vs_non_leap() -> None:
-    assert _billing_cycle_get_gap(date(2024, 6, 1)) == 30  # leap year
-    assert _billing_cycle_get_gap(date(2025, 6, 1)) == 31  # non-leap year
-
-
-def test_billing_gap_fallback_branch() -> None:
-    # month=13 exercises the fallback path (returns 30)
-    assert _billing_cycle_get_gap(cast("date", SimpleNamespace(month=13, year=2025))) == 30
-
-
-def test_estimate_billing_cycles_expansion() -> None:
-    cycles = _estimate_billing_cycles(date(2025, 7, 1), date(2025, 7, 31), date(2025, 5, 1), date(2025, 9, 1))
-    assert cycles[0][0] <= date(2025, 5, 1)
-    assert cycles[-1][1] >= date(2025, 9, 1)
-
-
-def test_estimate_billing_cycles_backward() -> None:
-    cycles = _estimate_billing_cycles(date(2025, 7, 31), date(2025, 7, 31), date(2025, 7, 1))
-    assert len(cycles) >= 1
-
-
-def test_estimate_billing_cycles_forward() -> None:
-    cycles = _estimate_billing_cycles(date(2025, 7, 1), date(2025, 7, 31), date(2025, 7, 1), latest=date(2025, 8, 15))
-    assert any(end > date(2025, 7, 31) for _, end in cycles)
-
-
-def test_estimate_billing_cycles_single_month() -> None:
-    cycles = _estimate_billing_cycles(date(2025, 1, 1), date(2025, 1, 31), date(2025, 1, 15))
-    assert len(cycles) == 1
-
-
-def test_find_billing_cycle_hit() -> None:
-    cycles = [(date(2025, 7, 1), date(2025, 7, 31))]
-    assert _find_billing_cycle_for_date(date(2025, 7, 15), cycles) == (
-        date(2025, 7, 1),
-        date(2025, 7, 31),
-    )
-
-
-def test_find_billing_cycle_miss() -> None:
-    cycles = _estimate_billing_cycles(date(2025, 7, 1), date(2025, 7, 31), date(2025, 5, 1), date(2025, 9, 1))
-    assert _find_billing_cycle_for_date(date(2030, 1, 1), cycles) is None
-
-
-# ---------------------------------------------------------------------------
-# 3. Coordinator lifecycle: initialization and _async_update_data
+# 2. Coordinator lifecycle: initialization and _async_update_data
 # ---------------------------------------------------------------------------
 
 
@@ -304,7 +236,7 @@ async def test_update_api_errors(coordinator: DominionSCCoordinator) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Statistics pipeline: _insert_statistics
+# 3. Statistics pipeline: _insert_statistics
 # ---------------------------------------------------------------------------
 
 
@@ -511,7 +443,7 @@ async def test_insert_statistics_backfill_path(
 
 
 # ---------------------------------------------------------------------------
-# 5. Statistics pipeline: _backfill_statistics and _update_statistics
+# 4. Statistics pipeline: _backfill_statistics and _update_statistics
 # ---------------------------------------------------------------------------
 
 
@@ -771,7 +703,7 @@ async def test_update_statistics_datetime_row_and_new_day(
 
 
 # ---------------------------------------------------------------------------
-# 6. Statistics pipeline: _aggregate_hourly_data
+# 5. Statistics pipeline: _aggregate_hourly_data
 # ---------------------------------------------------------------------------
 
 
@@ -853,7 +785,7 @@ def test_aggregate_gas_with_cost_mode_produces_cost_dict(
         "options",
         {CONF_GAS_COST_MODE: COST_MODE_RATE_32S},
     )
-    # Interval: 100 ft³ on 2026-09-01 (after effective date); cost = 1 therm x $2.04149
+    # Interval: 100 ft³ on 2026-09-01 (after effective date); cost = 1.036 therms x $2.04149
     when = datetime(2026, 9, 1, 10, 15, 0)
     forecast = make_forecast(when.date(), when.date())
     read = SimpleNamespace(start_time=when, end_time=when, consumption=100.0)
@@ -861,7 +793,7 @@ def test_aggregate_gas_with_cost_mode_produces_cost_dict(
     _, costs = coordinator._aggregate_hourly_data([read], gas_meta, forecast, when.date(), False)
     assert len(costs) == 1
     hour = when.replace(minute=0)
-    assert abs(costs[hour] - 2.04149) < 1e-6
+    assert abs(costs[hour] - 1.036 * 2.04149) < 1e-6
 
 
 def test_aggregate_fixed_empty_and_tiered_existing(
@@ -891,7 +823,7 @@ def test_aggregate_fixed_empty_and_tiered_existing(
 
 
 # ---------------------------------------------------------------------------
-# 7. Statistics pipeline: _process_and_insert_statistics and _push_cost_statistics
+# 6. Statistics pipeline: _process_and_insert_statistics and _push_cost_statistics
 # ---------------------------------------------------------------------------
 
 
@@ -972,49 +904,29 @@ async def test_process_empty_reads_with_last_stat_dt_updates_changed(
     assert changed[m.account] == last_dt
 
 
-async def test_process_zero_consumption_filter(
+async def test_process_keeps_zero_consumption_days(
     coordinator: DominionSCCoordinator,
 ) -> None:
-    """Zero-consumption days are filtered; changed dict is untouched."""
+    """An all-zero day is real data (e.g. summer gas) and reaches aggregation.
+
+    Days the API has no data for yet are absent from the feed, not zero-filled.
+    """
     coordinator.api.get_timezone = MagicMock(return_value="UTC")
     when = datetime.now().replace(minute=15, second=0, microsecond=0)
     zero = SimpleNamespace(start_time=when, end_time=when, consumption=0)
     coordinator.api.async_get_usage_reads = AsyncMock(return_value=[zero])
-    changed = {}
-    await coordinator._process_and_insert_statistics(
-        metadata(),
-        date.today() - timedelta(days=2),
-        date.today() - timedelta(days=1),
-        0,
-        0,
-        None,
-        changed,
-        make_forecast(date.today() - timedelta(days=10), date.today()),
-    )
-    assert changed == {}
-
-
-async def test_process_zero_filter_preserves_existing_last_changed(
-    coordinator: DominionSCCoordinator,
-) -> None:
-    """Zero-consumption filter when last_stat_dt is set: preserves changed entry."""
-    coordinator.api.get_timezone = MagicMock(return_value="UTC")
-    when = datetime.now().replace(minute=0, second=0, microsecond=0)
-    coordinator.api.async_get_usage_reads = AsyncMock(
-        return_value=[SimpleNamespace(start_time=when, end_time=when, consumption=0)]
-    )
-    changed = {"ELECTRIC": when}
-    await coordinator._process_and_insert_statistics(
-        metadata(),
-        when.date(),
-        when.date(),
-        0,
-        0,
-        when,
-        changed,
-        make_forecast(when.date(), when.date()),
-    )
-    assert changed["ELECTRIC"] == when
+    with patch.object(coordinator, "_aggregate_hourly_data", return_value=({}, {})) as aggregate:
+        await coordinator._process_and_insert_statistics(
+            metadata(),
+            date.today() - timedelta(days=2),
+            date.today() - timedelta(days=1),
+            0,
+            0,
+            None,
+            {},
+            make_forecast(date.today() - timedelta(days=10), date.today()),
+        )
+    assert aggregate.call_args.kwargs["usage_reads"] == [zero]
 
 
 async def test_process_success_pushes_consumption_and_cost(
@@ -1103,35 +1015,6 @@ async def test_process_gas_with_cost_mode_pushes_cost_statistics(
         )
     # Two push calls: one for consumption, one for cost
     assert push.call_count == 2
-
-
-async def test_process_zero_filter_and_no_aggregate_output(
-    coordinator: DominionSCCoordinator,
-) -> None:
-    coordinator.api.get_timezone = MagicMock(return_value="UTC")
-    when = datetime.now().replace(minute=15, second=0, microsecond=0)
-    rows = [
-        SimpleNamespace(start_time=when, end_time=when, consumption=0),
-        SimpleNamespace(
-            start_time=when + timedelta(days=1),
-            end_time=when + timedelta(days=1, hours=1),
-            consumption=1,
-        ),
-    ]
-    coordinator.api.async_get_usage_reads = AsyncMock(return_value=rows)
-    with patch.object(coordinator, "_aggregate_hourly_data", return_value=({}, {})):
-        changed = {"ELECTRIC": when}
-        await coordinator._process_and_insert_statistics(
-            metadata(),
-            when.date(),
-            when.date(),
-            0,
-            0,
-            when,
-            changed,
-            make_forecast(when.date(), when.date()),
-        )
-    assert changed["ELECTRIC"] == when
 
 
 async def test_process_empty_aggregate_output_without_last_stat(
@@ -1242,10 +1125,10 @@ def test_aggregate_skipped_hours_contribute_to_cumulative_wh(
 
     # For contrast: cost for 1 Wh at zero cumulative (under-boundary) would equal the
     # under rate, while at 800_000 cumulative it equals the over rate. Verify they differ.
-    cost_under_boundary = _calculate_cost_for_wh(1, hour2, 0, COST_MODE_RATE_8, 0, RATE_8)
-    cost_over_boundary = _calculate_cost_for_wh(1, hour2, 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    cost_under_boundary = price_usage(RATE_8, hour2, 1, MeterUnit.WATT_HOUR).amount
+    cost_over_boundary = price_usage(RATE_8, hour2, 1, MeterUnit.WATT_HOUR, cycle_usage_before=800_000).amount
     assert abs(cost_under_boundary - cost_over_boundary) > 1e-12
-    assert abs(costs[hour2] - cost_over_boundary) < 1e-9
+    assert abs(costs[hour2] - float(cost_over_boundary)) < 1e-9
 
 
 def test_aggregate_cost_start_date_gate(coordinator: DominionSCCoordinator) -> None:

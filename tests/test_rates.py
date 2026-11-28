@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from dominionsc import (
+    DEFAULT_THERMS_PER_CCF,
     RATE_1,
     RATE_2,
     RATE_5,
@@ -16,6 +17,7 @@ from dominionsc import (
     RESIDENTIAL_ELECTRIC_RATE_PLANS,
     RESIDENTIAL_GAS_RATE_PLANS,
     RatePlan,
+    rate_at,
 )
 
 from custom_components.dominionsc.const import (
@@ -30,13 +32,15 @@ from custom_components.dominionsc.const import (
     COST_MODE_RATE_32S,
     COST_MODE_RATE_32V,
 )
-from custom_components.dominionsc.cost import _calculate_cost_for_wh
 from custom_components.dominionsc.rates import (
     GAS_RATE_PLAN_REGISTRY,
     RATE_PLAN_REGISTRY,
     build_cost_mode_choices,
     build_gas_cost_mode_choices,
+    default_fixed_rate,
 )
+
+from ._builders import interval_cost
 
 
 def test_rate_plan_registry_contains_rate_8() -> None:
@@ -92,7 +96,7 @@ def test_build_cost_mode_choices_uses_library_plan_name() -> None:
 
 
 def test_build_cost_mode_choices_labels_come_from_library_plan_names() -> None:
-    """Labels are the library plan names, plus HA notes for Rate 7 and Rate 1."""
+    """Labels are the library plan names, plus the closed-plan and Rate 7 notes."""
     choices = build_cost_mode_choices()
     assert choices[COST_MODE_NONE] == "None (no cost calculation)"
     assert choices[COST_MODE_RATE_8] == RATE_8.name
@@ -122,6 +126,25 @@ def test_registries_mirror_library_catalogs() -> None:
     assert dict(RESIDENTIAL_GAS_RATE_PLANS) == GAS_RATE_PLAN_REGISTRY
 
 
+def test_closed_label_follows_library_eligibility() -> None:
+    """Only plans the library marks closed to new customers carry the note."""
+    choices = build_cost_mode_choices()
+    for code, plan in RATE_PLAN_REGISTRY.items():
+        assert choices[code].endswith(" (closed to new customers)") == plan.closed_to_new_customers, code
+
+
+def test_default_fixed_rate_is_current_rate_6_first_tier() -> None:
+    quote = rate_at(RATE_6, datetime.now(ZoneInfo("America/New_York")))
+    assert quote is not None
+    assert default_fixed_rate() == float(quote.price_per_unit)
+    assert default_fixed_rate() != 0.14164  # the stale 2025 constant it replaced
+
+
+def test_default_fixed_rate_zero_when_rate_6_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(RATE_PLAN_REGISTRY, COST_MODE_RATE_6)
+    assert default_fixed_rate() == 0.0
+
+
 # ---------------------------------------------------------------------------
 # Superseded tariff periods (data lives in the dominion-sc-power library)
 # ---------------------------------------------------------------------------
@@ -144,12 +167,12 @@ def test_cost_engine_prices_prior_period_from_library_history(
     summer = datetime(2025, 8, 15)
     winter = datetime(2026, 1, 15)
 
-    assert _calculate_cost_for_wh(100, summer, 0, mode, 0, plan) == pytest.approx(100 * s_under / 1000)
-    assert _calculate_cost_for_wh(100, summer, boundary_wh, mode, 0, plan) == pytest.approx(100 * s_over / 1000)
-    assert _calculate_cost_for_wh(100, winter, 0, mode, 0, plan) == pytest.approx(100 * w_under / 1000)
-    assert _calculate_cost_for_wh(100, winter, boundary_wh, mode, 0, plan) == pytest.approx(100 * w_over / 1000)
+    assert interval_cost(100, summer, 0, mode, 0, plan) == pytest.approx(100 * s_under / 1000)
+    assert interval_cost(100, summer, boundary_wh, mode, 0, plan) == pytest.approx(100 * s_over / 1000)
+    assert interval_cost(100, winter, 0, mode, 0, plan) == pytest.approx(100 * w_under / 1000)
+    assert interval_cost(100, winter, boundary_wh, mode, 0, plan) == pytest.approx(100 * w_over / 1000)
     # An interval straddling the boundary is split across both tiers.
-    straddle = _calculate_cost_for_wh(100, summer, boundary_wh - 40, mode, 0, plan)
+    straddle = interval_cost(100, summer, boundary_wh - 40, mode, 0, plan)
     assert straddle == pytest.approx((40 * s_under + 60 * s_over) / 1000)
 
 
@@ -191,15 +214,15 @@ _EARLIEST_PERIOD_START = [
 @pytest.mark.parametrize(("mode", "plan", "prior_rate"), _PRIOR_PERIOD_FLAT_RATES)
 def test_cost_engine_prices_prior_flat_period(mode: str, plan: RatePlan, prior_rate: float) -> None:
     """Flat electric intervals in the superseded period use the archived price."""
-    result = _calculate_cost_for_wh(1000, datetime(2025, 8, 15), 0, mode, 0, plan)
+    result = interval_cost(1000, datetime(2025, 8, 15), 0, mode, 0, plan)
     assert result == pytest.approx(1000 * prior_rate / 1000)
 
 
 @pytest.mark.parametrize(("mode", "plan", "prior_rate"), _PRIOR_PERIOD_GAS_RATES)
 def test_cost_engine_prices_prior_gas_period(mode: str, plan: RatePlan, prior_rate: float) -> None:
-    """Gas intervals in the superseded period use the archived price (100 ft³ = 1 therm)."""
-    result = _calculate_cost_for_wh(100.0, datetime(2025, 10, 15), 0, mode, 0, plan)
-    assert result == pytest.approx(prior_rate)
+    """Gas intervals in the superseded period use the archived price (100 ft³ = 1.036 therms)."""
+    result = interval_cost(100.0, datetime(2025, 10, 15), 0, mode, 0, plan)
+    assert result == pytest.approx(prior_rate * float(DEFAULT_THERMS_PER_CCF))
 
 
 @pytest.mark.parametrize(("mode", "plan", "when", "on_peak", "off_peak", "super_off"), _PRIOR_PERIOD_TOU_RATES)
@@ -211,22 +234,22 @@ def test_cost_engine_prices_prior_tou_period(
     # Summer windows: on-peak 4-8 PM, super-off-peak 1-5 AM, everything else off-peak.
     for hour, expected in ((17, on_peak), (10, off_peak), (2, super_off)):
         dt = when.replace(hour=hour, tzinfo=et)
-        assert _calculate_cost_for_wh(1000, dt, 0, mode, 0, plan) == pytest.approx(expected), (mode, hour)
+        assert interval_cost(1000, dt, 0, mode, 0, plan) == pytest.approx(expected), (mode, hour)
 
 
 @pytest.mark.parametrize(("mode", "plan", "earliest"), _EARLIEST_PERIOD_START)
 def test_cost_engine_zero_before_earliest_period(mode: str, plan: RatePlan, earliest: datetime) -> None:
     """Cost is zero the day before the earliest recorded period and non-zero on it."""
-    assert _calculate_cost_for_wh(100, earliest - timedelta(days=1), 0, mode, 0, plan) == 0.0
-    assert _calculate_cost_for_wh(100, earliest, 0, mode, 0, plan) > 0.0
+    assert interval_cost(100, earliest - timedelta(days=1), 0, mode, 0, plan) == 0.0
+    assert interval_cost(100, earliest, 0, mode, 0, plan) > 0.0
 
 
 @pytest.mark.parametrize(("mode", "plan", "earliest"), _EARLIEST_PERIOD_START)
 def test_cost_engine_period_boundaries(mode: str, plan: RatePlan, earliest: datetime) -> None:
     """Every plan switches off its superseded rates on 2026-07-01."""
     assert earliest < datetime(2026, 6, 30)
-    prior = _calculate_cost_for_wh(100, datetime(2026, 6, 30), 0, mode, 0, plan)
-    current = _calculate_cost_for_wh(100, datetime(2026, 7, 1), 0, mode, 0, plan)
+    prior = interval_cost(100, datetime(2026, 6, 30), 0, mode, 0, plan)
+    current = interval_cost(100, datetime(2026, 7, 1), 0, mode, 0, plan)
     assert prior != current
 
 
@@ -417,7 +440,7 @@ def test_summer_months_use_summer_over_tier(month: int) -> None:
     """May through September price the over-800 tier at the summer rate."""
     # 2027 keeps every month inside RATE_8's current period.
     when = datetime(2027, month, 15)
-    result = _calculate_cost_for_wh(100, when, 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    result = interval_cost(100, when, 800_000, COST_MODE_RATE_8, 0, RATE_8)
     assert result == pytest.approx(100 * _RATE_8_SUMMER_OVER / 1000), month
 
 
@@ -425,7 +448,7 @@ def test_summer_months_use_summer_over_tier(month: int) -> None:
 def test_winter_months_use_winter_over_tier(month: int) -> None:
     """October through April price the over-800 tier at the winter rate."""
     when = datetime(2027, month, 15)
-    result = _calculate_cost_for_wh(100, when, 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    result = interval_cost(100, when, 800_000, COST_MODE_RATE_8, 0, RATE_8)
     assert result == pytest.approx(100 * _RATE_8_WINTER_OVER / 1000), month
 
 
@@ -436,8 +459,8 @@ def test_may_is_summer_not_winter() -> None:
     PDFs say May. If someone "fixes" the month range to match the old docs, this
     fails rather than silently underpricing every May above 800 kWh.
     """
-    may = _calculate_cost_for_wh(100, datetime(2027, 5, 15), 800_000, COST_MODE_RATE_8, 0, RATE_8)
-    april = _calculate_cost_for_wh(100, datetime(2027, 4, 15), 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    may = interval_cost(100, datetime(2027, 5, 15), 800_000, COST_MODE_RATE_8, 0, RATE_8)
+    april = interval_cost(100, datetime(2027, 4, 15), 800_000, COST_MODE_RATE_8, 0, RATE_8)
     assert may > april
     assert may == pytest.approx(100 * _RATE_8_SUMMER_OVER / 1000)
     assert april == pytest.approx(100 * _RATE_8_WINTER_OVER / 1000)

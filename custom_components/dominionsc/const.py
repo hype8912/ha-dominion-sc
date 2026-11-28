@@ -23,8 +23,7 @@ truth and to avoid circular imports. Groupings:
     :data:`COST_MODE_RATE_32V`
 
 **Tuning parameters**
-    :data:`DEFAULT_FIXED_RATE`, :data:`EXTENDED_BACKFILL_DAYS`,
-    :data:`LOOKBACK_DAYS`
+    :data:`EXTENDED_BACKFILL_DAYS`, :data:`LOOKBACK_DAYS`
 
 Adding a new cost mode
 ----------------------
@@ -125,15 +124,7 @@ COST_MODE_RATE_8: Final = "rate_8"  # Residential Service (default)
 COST_MODE_RATE_32S: Final = "rate_32s"  # Gas Standard Service
 COST_MODE_RATE_32V: Final = "rate_32v"  # Gas Value Service
 
-# ---------------------------------------------------------------------------
-# Default values
-# ---------------------------------------------------------------------------
-
-# Default fixed rate when the user selects COST_MODE_FIXED but has not yet
-# entered a custom value. 0.14164 $/kWh matches the Rate 6 first-tier rate.
-# Note: internally cost calculations receive this value in $/kWh and convert
-# to $/Wh by dividing by 1000 (see cost._calculate_cost_for_wh).
-DEFAULT_FIXED_RATE: Final = 0.14164  # $/kWh
+# The default fixed rate is read from the library: see rates.default_fixed_rate.
 
 # ---------------------------------------------------------------------------
 # Backfill / lookback tuning

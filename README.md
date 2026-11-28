@@ -142,7 +142,7 @@ The date-range picker defaults its start date to the earliest consumption data a
 | Extended Backfill | Load up to 365 days of historical consumption | No | Off |
 | Extended Cost Backfill | Calculate cost for the extended range | No | Off |
 | Cost Mode | Electric cost calculation rate schedule | No | Rate 8 |
-| Fixed Rate | Custom rate in $/kWh (only when Cost Mode = Fixed) | No | 0.14164 |
+| Fixed Rate | Custom rate in $/kWh (only when Cost Mode = Fixed) | No | Current Rate 6 first-tier price |
 | Gas Cost Mode | Gas cost calculation rate schedule | No | None |
 
 ---
@@ -295,6 +295,7 @@ If you see a gap that starts on a specific date, your account's data was not ava
 - **Single Service Address**: Only one service address per Dominion Energy SC account is supported. Multiple service addresses may be added in a future release.
 - **Solar / Net Metering**: If your electric account has two meter registers (grid delivery and solar export), each register is recorded as its own statistic with the last six digits of the meter ID in its name. Dominion does not reliably report which register is import and which is export, so you must identify them yourself when adding them to the Energy Dashboard. Registers are detected only when the account is first set up.
 - **Cost Estimates**: Calculations are estimates based on the selected rate schedule. Actual bills may differ, particularly for historical data where billing-cycle boundaries must be estimated.
+- **Gas Heat Content**: Gas is billed in therms but metered in cubic feet. Costs convert at 1.036 therms per 100 ft³ (the EIA South Carolina average); your bill uses the heat content measured for your billing period, which varies slightly month to month.
 - **Fixed Charges Not Included**: Daily and monthly fixed charges (Basic Facilities Charge, DER Program charge) are not included in cost statistics. Only energy usage charges are calculated.
 - **Rate 7 Demand Charge**: For Rate 7 (Time-of-Use Demand), only the time-of-use energy portion is tracked. The monthly on-peak billing demand charge cannot be determined from interval data.
 - **TFA**: If your Dominion account has two-factor authentication enabled, you will be prompted to complete it during setup and periodically when the session token expires.

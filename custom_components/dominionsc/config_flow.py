@@ -81,11 +81,10 @@ from .const import (
     COST_MODE_FIXED,
     COST_MODE_NONE,
     COST_MODE_RATE_8,
-    DEFAULT_FIXED_RATE,
     DOMAIN,
 )
 from .options_flow import DominionSCOptionsFlow
-from .rates import build_cost_mode_choices, build_gas_cost_mode_choices
+from .rates import build_cost_mode_choices, build_gas_cost_mode_choices, default_fixed_rate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -454,7 +453,8 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
         Step 4a: Collect the custom $/kWh rate for fixed-rate mode.
 
         Only reached when the user chose ``COST_MODE_FIXED`` in the previous
-        step. Presents a numeric input pre-filled with ``DEFAULT_FIXED_RATE``.
+        step. Presents a numeric input pre-filled with the current Rate 6
+        first-tier price (:func:`~.rates.default_fixed_rate`).
         On submission, stores the rate in ``_options`` and creates the entry.
         """
         if user_input is not None:
@@ -468,7 +468,7 @@ class DominionSCConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="cost_mode_fixed_rate",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_FIXED_RATE, default=DEFAULT_FIXED_RATE): vol.Coerce(float),
+                    vol.Required(CONF_FIXED_RATE, default=default_fixed_rate()): vol.Coerce(float),
                 }
             ),
         )

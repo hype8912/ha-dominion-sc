@@ -56,8 +56,8 @@ ha-dominion-sc/
 │   │   ├── account_data.py         # DominionSCAccountData
 │   │   └── coordinator_data.py     # DominionSCData
 │   ├── rates.py                    # Rate plan adapter (COST_MODE_* → library RatePlan)
-│   ├── cost.py                     # Per-interval cost calculation
-│   ├── billing.py                  # Billing-cycle boundary estimation
+│   ├── cost.py                     # Cost config and per-interval pricing (via the library)
+│   ├── current_rate.py             # "Rate right now" for the current-rate sensors
 │   ├── aggregation.py              # Hourly interval aggregation
 │   ├── statistics_ids.py           # Statistic ID construction
 │   ├── strings.json                # UI translatable strings
@@ -137,7 +137,6 @@ Both paths converge at:
 _process_and_insert_statistics()
     │
     ├── API fetch (usage reads or register reads)
-    ├── Filter zero-consumption days
     ├── _aggregate_hourly_data()  →  aggregation.aggregate_hourly_data()
     └── async_add_external_statistics()  →  HA recorder
 ```
@@ -148,8 +147,8 @@ _process_and_insert_statistics()
 |---|---|---|
 | `models/` | No | Data containers (one dataclass per module, re-exported from the package) |
 | `rates.py` | No | Rate plan adapter (COST_MODE_* → library RatePlan) |
-| `cost.py` | No | Per-interval cost calculation |
-| `billing.py` | No | Billing-cycle boundary estimation |
+| `cost.py` | No | Cost config and per-interval pricing (via the library) |
+| `current_rate.py` | No | "Rate right now" for the current-rate sensors |
 | `aggregation.py` | No | Hourly interval bucketing |
 | `statistics_ids.py` | No | Statistic ID string construction |
 | `coordinator.py` | Yes | Orchestration, API calls, recorder writes |
@@ -189,13 +188,19 @@ the library; this module provides `RATE_PLAN_REGISTRY` (electric) and
 `RESIDENTIAL_ELECTRIC_RATE_PLANS` / `RESIDENTIAL_GAS_RATE_PLANS` catalogs, and
 the UI choice builders `build_cost_mode_choices()` /
 `build_gas_cost_mode_choices()`, which label each plan with its library
-`RatePlan.name` (plus short HA notes for Rate 1 and Rate 7).
+`RatePlan.name` (plus "closed to new customers" for plans the library marks
+closed, and an "energy cost only" note for Rate 7). `default_fixed_rate()`
+reads the current Rate 6 first-tier price as the fixed-rate form default.
 
-### `billing.py` — Billing cycle estimation
+### `cost.py` — Cost configuration and pricing
 
-Estimates historical billing-cycle boundaries from the single known current
-cycle provided by the API. Required for tiered-rate calculations (the tier
-resets at each cycle boundary).
+`_resolve_cost_config()` / `_resolve_gas_cost_config()` turn the options into
+a cost mode, fixed rate and library `RatePlan`. `IntervalCostCalculator`
+prices a chronological stream of reads under one cost mode: nothing for
+None, the user's $/kWh for Fixed, and the library's `UsagePricer` for a rate
+plan. The integration holds no tariff logic of its own: tariff periods,
+seasons, tiers, time-of-use windows, unit conversion (Wh → kWh, ft³ → therms)
+and billing-cycle estimation all come from `dominion-sc-power`.
 
 ### `statistics_ids.py` — ID construction
 
@@ -230,16 +235,16 @@ and continues from that value when appending new rows.
 
 ### 5.3 Tiered Rate Calculations
 
-Dominion's Rate 8, Rate 6, and Rate 1 are two-tier rates:
-- **First 800 kWh** per billing cycle: charged at `rate_under`.
-- **Over 800 kWh**: charged at `rate_over`.
+Dominion's Rate 8, Rate 6, and Rate 1 are tiered: the first 800 kWh per
+billing cycle is charged at one price and usage above it at another.
 
-The integration tracks cumulative Wh consumed within each billing cycle.
-When the cumulative counter crosses 800 kWh, the cost for that interval is
-split: part at `rate_under`, part at `rate_over`. See `cost._calculate_tiered_cost()`.
-
-The cumulative counter **resets to 0** at each billing-cycle boundary. The
-boundaries are estimated by `billing._estimate_billing_cycles()`.
+The library's `UsagePricer` (wrapped by `cost.IntervalCostCalculator`) tracks
+usage within each billing cycle and splits an interval that crosses a tier
+boundary. The integration estimates the cycles with
+`dominionsc.estimate_billing_cycles()`, anchored on the forecast's current
+cycle, and the pricer resets usage at each boundary. Reads must be fed in time
+order; hours that are already recorded, or before the cost start date, go
+through `observe()` so they still count toward the cycle.
 
 ### 5.3.1 Rate History
 
@@ -247,9 +252,9 @@ Rates change over time, so the price for an interval depends on its date, not
 only on the selected plan. The `dominion-sc-power` library keeps every known
 tariff period for a plan (for example `RATE_8_2025` for 2025-07-23 through
 2026-06-30, then the current `RATE_8`).
-`cost._calculate_cost_for_wh()` calls `dominionsc.get_rate_plan_for_date()` with
-the plan's code and the interval's date, and prices the interval with whichever
-period is returned. Intervals before the earliest known period cost $0.
+The library prices each interval with the period in effect at its own
+timestamp (`dominionsc.resolve_plan_for()`). Intervals before the earliest
+known period cost $0.
 
 Every plan now has at least one superseded period. The earliest recorded period
 per plan:
@@ -484,7 +489,7 @@ Tests are in `tests/`. The main fixtures are in `conftest.py`:
 - Mocked recorder functions (`get_last_statistics`, `statistics_during_period`,
   `async_add_external_statistics`).
 
-The pure modules (`billing.py`, `rates.py`, `cost.py`, `aggregation.py`,
+The pure modules (`rates.py`, `cost.py`, `current_rate.py`, `aggregation.py`,
 `statistics_ids.py`) are tested with synthetic inputs — no HA mocking needed.
 
 Most coordinator tests mock each recorder call individually with a

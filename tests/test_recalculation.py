@@ -223,13 +223,16 @@ async def test_recalculate_tiered_and_seeded(
             return_value=recorder,
         ),
         patch(
-            "custom_components.dominionsc.coordinator._calculate_cost_for_wh",
+            "custom_components.dominionsc.coordinator.IntervalCostCalculator.price",
             return_value=1.0,
         ) as calc,
+        patch("custom_components.dominionsc.coordinator.IntervalCostCalculator.observe") as observe,
         patch.object(coordinator, "_push_cost_statistics") as push,
     ):
         await coordinator._async_recalculate_historic_costs_locked(start, end, {CONF_COST_MODE: COST_MODE_RATE_8})
-    assert calc.call_count == 2
+    # The row before the window only seeds cycle-to-date usage; the one inside is priced.
+    assert observe.call_count == 1
+    assert calc.call_count == 1
     assert push.called
 
 
@@ -319,7 +322,7 @@ async def test_recalculate_gas_success(coordinator: DominionSCCoordinator) -> No
     rows = {
         cid: [
             {
-                # 1000 ft³ -> 10 therms -> 10 * $2.04149 = $20.4149 at Rate 32S.
+                # 1000 ft³ -> 10.36 therms (1.036 therms/CCF) -> 10.36 * $2.04149 at Rate 32S.
                 "start": datetime.combine(start, datetime.min.time()).timestamp(),
                 "state": 1000.0,
             }
@@ -347,7 +350,7 @@ async def test_recalculate_gas_success(coordinator: DominionSCCoordinator) -> No
         )
     push.assert_called_once()
     assert push.call_args.args[0] == "dominionsc:123_main_gas_energy_cost"
-    assert push.call_args.args[-1] == pytest.approx(20.4149)
+    assert push.call_args.args[-1] == pytest.approx(10.36 * 2.04149)
 
 
 async def test_recalculate_electric_and_gas_both_run(

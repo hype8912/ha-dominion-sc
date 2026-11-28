@@ -55,7 +55,7 @@ Statistics data flow
 Module-level re-exports
 -----------------------
 The data models and pure helpers that were originally in this file now live in
-:mod:`.models`, :mod:`.cost`, :mod:`.billing`, :mod:`.aggregation`, and
+:mod:`.models`, :mod:`.cost`, :mod:`.aggregation`, and
 :mod:`.statistics_ids`. They are re-exported here via ``__all__`` so that
 existing imports of ``from ...coordinator import <name>`` continue to work
 without change. See docs/REFACTOR_PLAN.md for the full migration history.
@@ -68,10 +68,13 @@ from string import Template
 from typing import Any, cast
 
 from dominionsc import (
+    BillingCycle,
     DominionSC,
     Forecast,
     RatePlan,
     create_cookie_jar,
+    estimate_billing_cycles,
+    rate_at,
 )
 from dominionsc.exceptions import ApiException, CannotConnect, InvalidAuth, MfaChallenge
 from dominionsc.models.register_reads import RegisterReads
@@ -97,11 +100,6 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
 
 from .aggregation import aggregate_hourly_data
-from .billing import (
-    _billing_cycle_get_gap,
-    _estimate_billing_cycles,
-    _find_billing_cycle_for_date,
-)
 from .const import (
     CONF_EXTENDED_BACKFILL,
     CONF_EXTENDED_COST_BACKFILL,
@@ -113,13 +111,12 @@ from .const import (
     EXTENDED_BACKFILL_DAYS,
     LOOKBACK_DAYS,
 )
-from .cost import _calculate_cost_for_wh, _rate_plan_is_tiered, _resolve_cost_config, _resolve_gas_cost_config
+from .cost import IntervalCostCalculator, _resolve_cost_config, _resolve_gas_cost_config, meter_unit_for
 from .models import (
     DominionSCAccountData,
     DominionSCData,
     DominionSCStatisticMetadata,
 )
-from .rates import RATE_PLAN_REGISTRY
 from .statistics_ids import _build_register_statistic_ids, _build_statistic_ids
 
 _LOGGER = logging.getLogger(__name__)
@@ -127,31 +124,27 @@ _LOGGER = logging.getLogger(__name__)
 type DominionSCConfigEntry = ConfigEntry[DominionSCCoordinator]
 
 # Re-exported for backward compatibility. The dataclasses now live in
-# models/, the pure cost helpers in cost.py, the billing-cycle helpers in
-# billing.py, and statistic-id construction in statistics_ids.py; existing
-# imports of ``from ...coordinator import <name>`` continue to resolve via
-# these re-exports. See docs/REFACTOR_PLAN.md Phase 2.
+# models/, the cost-config helpers in cost.py, and statistic-id construction
+# in statistics_ids.py; existing imports of ``from ...coordinator import
+# <name>`` continue to resolve via these re-exports.
 __all__: list[str] = [
     "DominionSCAccountData",
     "DominionSCConfigEntry",
     "DominionSCCoordinator",
     "DominionSCData",
     "DominionSCStatisticMetadata",
-    "_billing_cycle_get_gap",
     "_build_register_statistic_ids",
     "_build_statistic_ids",
-    "_calculate_cost_for_wh",
-    "_estimate_billing_cycles",
-    "_find_billing_cycle_for_date",
     "_resolve_cost_config",
     "_resolve_gas_cost_config",
 ]
 
 
 # ---------------------------------------------------------------------------
-# The pure helpers (statistic-id / cost / billing-cycle construction) that
-# previously lived here now live in statistics_ids.py, cost.py, and billing.py
-# respectively, and are re-exported above for backward compatibility.
+# The pure helpers (statistic-id construction, cost config) that previously
+# lived here now live in statistics_ids.py and cost.py, and are re-exported
+# above for backward compatibility. Billing-cycle estimation and pricing come
+# from the dominion-sc-power library.
 # ---------------------------------------------------------------------------
 
 
@@ -345,7 +338,11 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         ``None`` and the sensor reports the first tier.
         """
         _, _, rate_plan = _resolve_cost_config(self.config_entry.options)
-        if "ELECTRIC" not in accounts or forecast is None or rate_plan is None or not _rate_plan_is_tiered(rate_plan):
+        if "ELECTRIC" not in accounts or forecast is None or rate_plan is None:
+            return None
+        # Only a tiered plan's quote depends on cycle-to-date usage.
+        quote = rate_at(rate_plan, dt_util.now())
+        if quote is None or quote.tier is None:
             return None
         consumption_id, _, _ = _build_statistic_ids(service_addr, "ELECTRIC")
         cycle_start = dt_util.start_of_local_day(forecast.start_date)
@@ -1019,22 +1016,18 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         """
         if is_electric:
             cost_mode_here, fixed_rate_here, rate_plan_here = _resolve_cost_config(self.config_entry.options)
-            is_tiered_rate = cost_mode_here in RATE_PLAN_REGISTRY
         else:
-            # Gas accounts: resolve gas cost config; no fixed rate or tiered mode.
+            # Gas accounts: resolve gas cost config; there is no fixed-rate mode.
             cost_mode_here, rate_plan_here = _resolve_gas_cost_config(self.config_entry.options)
             fixed_rate_here = 0.0
-            is_tiered_rate = False
         return aggregate_hourly_data(
             usage_reads=usage_reads,
             metadata=metadata,
             forecast=forecast,
             start_date=start_date,
-            is_electric=is_electric,
             cost_mode=cost_mode_here,
             fixed_rate=fixed_rate_here,
             rate_plan=rate_plan_here,
-            is_tiered_rate=is_tiered_rate,
             cost_start_date=cost_start_date,
             existing_hours=existing_hours,
         )
@@ -1063,13 +1056,11 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
            ``async_get_usage_reads``) or register-specific (multi-register path
            via ``async_get_register_reads``, filtered to this metadata's
            ``usage_point_id``).
-        3. Filters out zero-consumption days. The API sometimes returns zeros
-           for days where data hasn't been processed yet (e.g. holidays or
-           very recent dates). Including zeros would insert false "no usage"
-           records that are difficult to correct later.
-        4. Aggregates raw intervals into hourly buckets using
-           :meth:`_aggregate_hourly_data`.
-        5. Builds cumulative ``StatisticData`` rows (each row's ``sum`` includes
+        3. Aggregates raw intervals into hourly buckets using
+           :meth:`_aggregate_hourly_data`. Days the API has no data for yet
+           are absent from the feed rather than zero-filled, so every
+           returned reading (including real zero-usage days) is kept.
+        4. Builds cumulative ``StatisticData`` rows (each row's ``sum`` includes
            all preceding rows) and submits them to the HA recorder via
            ``async_add_external_statistics``.
 
@@ -1144,31 +1135,6 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                 start_date,
                 data_date,
             )
-            # Set last_changed to the last statistic time if we have one
-            if last_stat_dt:
-                last_changed_per_account[metadata.account] = last_stat_dt
-            return
-
-        # Calculate daily totals to identify zero-consumption days (API may return
-        # zeros when data isn't available yet, e.g., during holidays)
-        daily_totals: dict[date, float] = {}
-        for usage_read in usage_reads:
-            d = usage_read.start_time.date()
-            daily_totals.setdefault(d, 0.0)
-            daily_totals[d] += usage_read.consumption
-
-        # Filter out intervals from zero-consumption days
-        zero_days = {d for d, total in daily_totals.items() if total == 0}
-        if zero_days:
-            _LOGGER.warning(
-                "Skipping %d days with zero consumption (data not yet available): %s",
-                len(zero_days),
-                sorted(zero_days),
-            )
-            usage_reads = [i for i in usage_reads if i.start_time.date() not in zero_days]
-
-        if not usage_reads:
-            _LOGGER.debug("No valid interval data after filtering zero days")
             # Set last_changed to the last statistic time if we have one
             if last_stat_dt:
                 last_changed_per_account[metadata.account] = last_stat_dt
@@ -1393,9 +1359,8 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             if "ELECTRIC" not in accounts:
                 _LOGGER.info("No ELECTRIC account found; nothing to recalculate.")
             else:
-                is_tiered = new_cost_mode in RATE_PLAN_REGISTRY
-                billing_cycles: list[tuple[date, date]] = []
-                if is_tiered:
+                billing_cycles: tuple[BillingCycle, ...] = ()
+                if rate_plan is not None:
                     # Prefer the forecast the last poll already fetched. Only
                     # ``start_date``/``end_date`` are used here, to anchor the
                     # billing-cycle estimate, so a cached forecast is as good as
@@ -1406,12 +1371,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                     forecast = self.data.forecast if self.data else None
                     if forecast is None:
                         forecast = await self.api.async_get_forecast()
-                    billing_cycles = _estimate_billing_cycles(
-                        forecast.start_date,
-                        forecast.end_date,
-                        start_date,
-                        latest=end_date,
-                    )
+                    billing_cycles = estimate_billing_cycles(forecast, earliest=start_date, latest=end_date)
                 await self._recalculate_one_account(
                     account="ELECTRIC",
                     canonical_addr=canonical_addr,
@@ -1438,7 +1398,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                     cost_mode=new_gas_cost_mode,
                     fixed_rate=0.0,
                     rate_plan=gas_rate_plan,
-                    billing_cycles=[],
+                    billing_cycles=(),
                     start_date=start_date,
                     end_date=end_date,
                     window_start=window_start,
@@ -1455,7 +1415,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         cost_mode: str,
         fixed_rate: float,
         rate_plan: RatePlan | None,
-        billing_cycles: list[tuple[date, date]],
+        billing_cycles: tuple[BillingCycle, ...],
         start_date: date,
         end_date: date,
         window_start: datetime,
@@ -1471,14 +1431,15 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         1. **Fetch consumption rows** from the recorder. When ``billing_cycles``
            is non-empty, the fetch window extends back to the start of the
            earliest cycle (which may be before ``start_date``) so the
-           cumulative Wh counter is seeded correctly for mid-cycle starts.
+           cycle-to-date usage is seeded correctly for mid-cycle starts.
         2. **Seed the running cost sum** from the last cost statistic row that
            precedes the window, so the recalculated series stays continuous
            with any pre-existing rows outside the window.
-        3. **Price each consumption row**, resetting ``cumulative_wh`` at
-           billing-cycle boundaries when ``billing_cycles`` is non-empty. Only
-           rows within the requested window are emitted; earlier rows are
-           used only for Wh seeding.
+        3. **Price each consumption row** with an
+           :class:`~.cost.IntervalCostCalculator`, which resets cycle-to-date
+           usage at ``billing_cycles`` boundaries. Only rows within the
+           requested window are priced and emitted; earlier rows are only
+           counted toward cycle-to-date usage.
         4. **Upsert** via :meth:`_push_cost_statistics`.
 
         Args:
@@ -1490,10 +1451,9 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                              GAS, which has no fixed-rate mode of its own.
             rate_plan:       Library ``RatePlan`` for tiered/flat/TOU modes,
                              or ``None``.
-            billing_cycles:  Estimated billing-cycle boundaries for tier
-                             resets, or an empty list for rates with no tiers
-                             (gas is always flat; fixed/TOU electric rates
-                             have no tiers either).
+            billing_cycles:  Estimated billing cycles for tier resets, or empty
+                             when no rate plan is selected (fixed rate) or
+                             for gas, whose plans have no tiers.
             start_date:      First day of the recalculation window (inclusive).
             end_date:        Last day of the window (inclusive).
             window_start:    ``start_date`` as a timezone-aware datetime.
@@ -1506,13 +1466,13 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         """
         consumption_id, cost_id, name_prefix = _build_statistic_ids(canonical_addr, account)
 
-        # For tiered rates, start from the earliest estimated cycle so the
-        # cumulative Wh counter is correct even when the window is mid-cycle.
+        # Start from the earliest estimated cycle so cycle-to-date usage is
+        # correct even when the window starts mid-cycle.
         fetch_start = window_start
         if billing_cycles:
             fetch_start = min(
                 fetch_start,
-                datetime.combine(billing_cycles[0][0], datetime.min.time()).replace(tzinfo=tz),
+                datetime.combine(billing_cycles[0].start, datetime.min.time()).replace(tzinfo=tz),
             )
 
         # No upper bound: every hour from the window start through the end of
@@ -1560,36 +1520,24 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         ).get(cost_id, [])
         pre_cost_sum = float(prior_cost_rows[-1].get("sum") or 0.0) if prior_cost_rows else 0.0
 
-        # ── Price each row, resetting cumulative usage at cycle boundaries ────
+        # ── Price each row; the calculator resets usage at cycle boundaries ───
         cost_statistics: list[StatisticData] = []
         running_sum = pre_cost_sum
-        current_cycle: tuple[date, date] | None = None
-        cumulative_usage = 0.0
+        calculator = IntervalCostCalculator(cost_mode, fixed_rate, rate_plan, meter_unit_for(account), billing_cycles)
 
         for row in consumption_rows:
             hour_dt = datetime.fromtimestamp(row["start"], tz=dt_util.UTC)
             interval_usage = float(row.get("state") or 0.0)
             row_date = hour_dt.astimezone(tz).date() if tz else hour_dt.date()
 
-            if billing_cycles:
-                row_cycle = _find_billing_cycle_for_date(row_date, billing_cycles)
-                if row_cycle != current_cycle:
-                    current_cycle = row_cycle
-                    cumulative_usage = 0.0
+            # Rows before the window were only fetched to seed cycle-to-date
+            # usage for a mid-cycle start.
+            if row_date < start_date:
+                calculator.observe(hour_dt, interval_usage)
+                continue
 
-            cost = _calculate_cost_for_wh(
-                interval_usage,
-                hour_dt,
-                cumulative_usage,
-                cost_mode,
-                fixed_rate,
-                rate_plan,
-            )
-            cumulative_usage += interval_usage
-
-            # Only emit rows within the requested window (earlier rows are
-            # only fetched to seed the cumulative counter for mid-cycle starts)
-            if cost > 0 and row_date >= start_date:
+            cost = calculator.price(hour_dt, interval_usage)
+            if cost > 0:
                 running_sum += cost
                 cost_statistics.append(StatisticData(start=hour_dt, state=cost, sum=running_sum))
 

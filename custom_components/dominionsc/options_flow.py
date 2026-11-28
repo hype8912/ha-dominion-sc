@@ -52,13 +52,13 @@ from .const import (
     COST_MODE_FIXED,
     COST_MODE_NONE,
     COST_MODE_RATE_8,
-    DEFAULT_FIXED_RATE,
     DOMAIN,
 )
 from .rates import (
     RATE_PLAN_REGISTRY,
     build_cost_mode_choices,
     build_gas_cost_mode_choices,
+    default_fixed_rate,
 )
 from .statistics_ids import _build_statistic_ids
 
@@ -259,7 +259,9 @@ class DominionSCOptionsFlow(OptionsFlow):
                 {
                     vol.Required(
                         CONF_FIXED_RATE,
-                        default=current_options.get(CONF_FIXED_RATE, DEFAULT_FIXED_RATE),
+                        default=(
+                            current_options[CONF_FIXED_RATE] if CONF_FIXED_RATE in current_options else default_fixed_rate()
+                        ),
                     ): vol.Coerce(float),
                 }
             ),

@@ -10,7 +10,9 @@ The rate definitions live in the ``dominion-sc-power`` library
   a plan added to the library appears here without any change.
 - Building the UI selector dicts used by :mod:`.config_flow` and
   :mod:`.options_flow` via :func:`build_cost_mode_choices` and
-  :func:`build_gas_cost_mode_choices`. Labels come from ``RatePlan.name``.
+  :func:`build_gas_cost_mode_choices`. Labels come from ``RatePlan.name`` and
+  ``RatePlan.closed_to_new_customers``.
+- :func:`default_fixed_rate`, the pre-filled value for a fixed-rate setup.
 
 A ``COST_MODE_*`` constant in :mod:`.const` is only needed for plans the
 integration refers to by name in code (e.g. the Rate 8 default).
@@ -18,12 +20,19 @@ integration refers to by name in code (e.g. the Rate 8 default).
 
 from __future__ import annotations
 
-from dominionsc import RESIDENTIAL_ELECTRIC_RATE_PLANS, RESIDENTIAL_GAS_RATE_PLANS, RatePlan
+from datetime import datetime
+
+from dominionsc import (
+    RESIDENTIAL_ELECTRIC_RATE_PLANS,
+    RESIDENTIAL_GAS_RATE_PLANS,
+    UTILITY_TIMEZONE,
+    RatePlan,
+    rate_at,
+)
 
 from .const import (
     COST_MODE_FIXED,
     COST_MODE_NONE,
-    COST_MODE_RATE_1,
     COST_MODE_RATE_2,
     COST_MODE_RATE_5,
     COST_MODE_RATE_6,
@@ -50,13 +59,25 @@ _ELECTRIC_DISPLAY_ORDER: tuple[str, ...] = (
 # Integration-specific notes appended to the library plan name.
 _LABEL_SUFFIXES: dict[str, str] = {
     COST_MODE_RATE_7: " (energy cost only)",  # demand charge is not tracked
-    COST_MODE_RATE_1: " (closed to new customers)",
 }
 
 
 def _plan_label(code: str, plan: RatePlan) -> str:
-    """Return the selector label for *plan*: library name plus any HA-specific note."""
-    return f"{plan.name}{_LABEL_SUFFIXES.get(code, '')}"
+    """Return the selector label for *plan*: library name plus any notes."""
+    closed = " (closed to new customers)" if plan.closed_to_new_customers else ""
+    return f"{plan.name}{closed}{_LABEL_SUFFIXES.get(code, '')}"
+
+
+def default_fixed_rate() -> float:
+    """
+    Return the $/kWh pre-filled when the user picks a fixed rate.
+
+    This is the current Rate 6 first-tier price, read from the library so it
+    tracks tariff updates. Returns 0.0 if the library cannot quote Rate 6 now.
+    """
+    plan = RATE_PLAN_REGISTRY.get(COST_MODE_RATE_6)
+    quote = rate_at(plan, datetime.now(UTILITY_TIMEZONE)) if plan is not None else None
+    return float(quote.price_per_unit) if quote is not None else 0.0
 
 
 def build_cost_mode_choices() -> dict[str, str]:

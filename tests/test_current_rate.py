@@ -150,6 +150,22 @@ def test_flat_electric_and_gas() -> None:
     assert gas.price > 0
 
 
+def test_flat_plans_report_season_and_constant_price() -> None:
+    """Flat plans price the same all year but still report the season, like every plan."""
+    # Both dates sit inside the current tariff period (from 2026-07-01).
+    summer = datetime(2026, 8, 15, 12, tzinfo=_TZ)
+    winter = datetime(2027, 1, 15, 2, tzinfo=_TZ)
+    for mode, registry in ((COST_MODE_RATE_2, RATE_PLAN_REGISTRY), (COST_MODE_RATE_32S, GAS_RATE_PLAN_REGISTRY)):
+        plan = registry[mode]
+        summer_rate = resolve_current_rate(mode, 0, plan, summer, None)
+        winter_rate = resolve_current_rate(mode, 0, plan, winter, None)
+        assert summer_rate is not None
+        assert winter_rate is not None
+        assert summer_rate.attributes["season"] == "summer"
+        assert winter_rate.attributes["season"] == "winter"
+        assert summer_rate.price == winter_rate.price
+
+
 def test_before_any_tariff_period_is_none() -> None:
     plan = RATE_PLAN_REGISTRY[COST_MODE_RATE_8]
     assert resolve_current_rate(COST_MODE_RATE_8, 0, plan, datetime(1990, 1, 1, tzinfo=_TZ), 0) is None

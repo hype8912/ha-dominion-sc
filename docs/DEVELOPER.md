@@ -29,8 +29,10 @@ pulls hourly energy usage data into HA's long-term statistics database. That
 data appears in the **Energy Dashboard** and can be used to track consumption
 trends and estimated costs.
 
-The integration also exposes a handful of **sensor entities** for billing
-metadata (cost to date, forecasted cost, billing cycle dates).
+The integration also exposes **sensor entities** for billing metadata (cost
+to date, forecasted cost, billing cycle dates, days remaining), usage so far
+this billing cycle, and the rate in effect right now (price, time-of-use
+period, usage tier).
 
 The Dominion API is accessed via the external
 [dominion-sc-power](https://github.com/sctigercat1/dominion-sc-power) library
@@ -64,12 +66,16 @@ ha-dominion-sc/
 │   └── translations/en.json        # English translations
 ├── tests/                          # Test suite
 │   ├── conftest.py                 # pytest fixtures
+│   ├── _builders.py                # Shared test-data builders (plain functions)
 │   ├── _fake_recorder.py           # In-memory recorder stand-in (see Section 7)
 │   ├── test_config_flow.py
 │   ├── test_coordinator.py
 │   ├── test_coordinator_scenarios.py  # Multi-poll scenarios via _fake_recorder
+│   ├── test_recalculation.py
 │   ├── test_phase5_register_aware.py
 │   ├── test_sensor.py
+│   ├── test_current_rate.py
+│   ├── test_cost.py
 │   ├── test_rates.py
 │   ├── test_const.py
 │   └── test_init.py
@@ -177,6 +183,7 @@ The central orchestrator. Key methods:
 | `_backfill_statistics()` | First poll for an account | Loads historical data |
 | `_update_statistics()` | Subsequent polls | Adds new + gap-fills |
 | `_process_and_insert_statistics()` | Both paths above | Fetches, aggregates, writes |
+| `_async_cycle_usage()` | From `_async_update_data` | Sums an account's consumption statistics since the cycle start (via `_async_electric_cycle_kwh()` in kWh and `_async_gas_cycle_usage()` in ft³). Reads the legacy statistic ID only, so multi-register installs get `None`; can trail by one poll because this poll's rows may not be saved yet |
 | `async_recalculate_historic_costs()` | From options flow | Re-prices historical data for ELECTRIC and/or GAS (whichever has a non-`COST_MODE_NONE` mode in the new options), each via `_recalculate_one_account()` |
 
 ### `rates.py` — Rate schedule adapter
@@ -221,8 +228,11 @@ HA has two ways to store numeric time-series data:
   Retained indefinitely, used by the Energy Dashboard.
 
 This integration uses **long-term statistics** for energy and cost data.
-The sensor entities exposed by `sensor.py` only show billing metadata
-(cost-to-date, forecast, etc.) — they do not produce the energy statistics.
+The sensor entities exposed by `sensor.py` do not produce the energy
+statistics. Most show billing metadata (cost-to-date, forecast, etc.); the
+cycle-usage sensors and the gas cost sensor read totals *back* from the
+statistics, so users should not add them to the Energy Dashboard (that would
+count the same usage twice).
 
 ### 5.2 Cumulative Sum Statistics
 
@@ -245,6 +255,11 @@ boundary. The integration estimates the cycles with
 cycle, and the pricer resets usage at each boundary. Reads must be fed in time
 order; hours that are already recorded, or before the cost start date, go
 through `observe()` so they still count toward the cycle.
+
+The live current-rate and usage-tier sensors pick the tier differently: they
+pass `DominionSCData.electric_cycle_kwh` (the cycle's statistics so far) to
+`dominionsc.rate_at()`. When that is `None` the library quotes the first tier
+and the sensors report `tier_usage_known: False`.
 
 ### 5.3.1 Rate History
 
@@ -421,9 +436,20 @@ entry automatically.
 1. In `sensor.py`: add a new `DominionSCAccountSensorDescription` to
    `ACCOUNT_SENSORS` (for per-account data) or a
    `DominionSCBillingSensorDescription` to `BILLING_SENSORS` (for forecast
-   data).
+   data). A sensor that only applies to some installs (an account type or a
+   rate plan) gets a standalone description instead, appended conditionally
+   in `async_setup_entry()` — see `ELECTRIC_CYCLE_USAGE_SENSOR` and
+   `GAS_CYCLE_USAGE_SENSOR`.
+   A sensor derived from the rate in effect *now* subclasses
+   `DominionSCRateSensor` and overrides `_refresh_rate()`; it then refreshes
+   every minute as well as on each poll (see `DominionSCRatePeriodSensor`
+   and `DominionSCRateTierSensor`).
 2. Add the translation key to `strings.json` and `translations/en.json`.
-3. Add a test in `test_sensor.py`.
+3. Add a row to the README's sensor tables.
+4. Add a test in `test_sensor.py` (or `test_current_rate.py` for rate sensors).
+
+Niche or diagnostic sensors set `entity_registry_enabled_default=False` so
+they are hidden until the user enables them.
 
 Description fields:
 - `value_fn`: required. Callable that receives `DominionSCAccountData` (account
@@ -434,6 +460,9 @@ Description fields:
   that receives the full `DominionSCData` and returns a UTC-aware `datetime`
   of the last reset. HA uses this to avoid misclassifying the drop as a negative
   delta. Leave `None` (the default) for all other sensors.
+- `refresh_daily`: optional, billing descriptions only. Set `True` for values
+  that depend on today's date (e.g. `days_remaining`) so the entity
+  re-evaluates just after local midnight instead of waiting for the next poll.
 
 **State class guidance:**
 - Use `TOTAL` for running sums that reset on a known event (e.g. `cost_to_date`
@@ -517,8 +546,11 @@ and add tests for every new branch.
 | `test_config_flow.py` | All config flow steps, TFA, reauth, gas cost mode, pilot ID |
 | `test_coordinator.py` | Comprehensive coordinator scenarios, cost calculation, statistics pipeline |
 | `test_coordinator_scenarios.py` | Multi-poll scenarios (gap-fill, recalculation) via `_fake_recorder.py` |
+| `test_recalculation.py` | Historic cost recalculation: which accounts are re-priced, cost-sum seeding, API failures |
 | `test_phase5_register_aware.py` | Register discovery, multi-register routing |
 | `test_sensor.py` | Sensor entity value extraction, gas cost sensor |
+| `test_current_rate.py` | `resolve_current_rate`, cycle-usage sums, and the rate, period, tier and cycle-usage sensors |
+| `test_cost.py` | Cost config resolution and `IntervalCostCalculator` routing |
 | `test_rates.py` | Rate plan registry, cost mode choices, prior-period pricing via library history |
 | `test_const.py` | `clean_service_addr` output |
 | `test_init.py` | `async_setup_entry`, `async_unload_entry`, schema version notification |

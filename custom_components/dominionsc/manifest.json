@@ -11,5 +11,5 @@
   "loggers": ["dominionsc"],
   "quality_scale": "bronze",
   "requirements": ["dominion-sc-power==0.4.0"],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

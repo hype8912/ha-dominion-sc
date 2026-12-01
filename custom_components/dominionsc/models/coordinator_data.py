@@ -30,7 +30,7 @@ class DominionSCData:
                                 and to build stable statistic IDs.
         last_updated:           UTC timestamp of when this data was fetched.
                                 Exposed as the ``last_updated`` diagnostic sensor.
-        gas_cost_to_date:       Running gas cost from statistics, or ``None``.
+        gas_cost_to_date:       Gas cost this billing cycle (USD), or ``None``.
         electric_cycle_kwh:     kWh of electric usage recorded in statistics since
                                 the current billing cycle started, or ``None`` when
                                 unavailable. Exposed as the cycle-usage sensor and

@@ -41,6 +41,7 @@ def _no_cycle_usage_query():
     with (
         patch.object(DominionSCCoordinator, "_async_electric_cycle_kwh", new=AsyncMock(return_value=None)),
         patch.object(DominionSCCoordinator, "_async_gas_cycle_usage", new=AsyncMock(return_value=None)),
+        patch.object(DominionSCCoordinator, "_async_gas_cycle_cost", new=AsyncMock(return_value=None)),
     ):
         yield
 
@@ -325,7 +326,7 @@ async def test_recalculate_gas_success(coordinator: DominionSCCoordinator) -> No
     rows = {
         cid: [
             {
-                # 1000 ft³ -> 10.36 therms (1.036 therms/CCF) -> 10.36 * $2.04149 at Rate 32S.
+                # 1000 ft³ -> 10.38 therms (1.038 therms/CCF) -> 10.38 * $2.04149 at Rate 32S.
                 "start": datetime.combine(start, datetime.min.time()).timestamp(),
                 "state": 1000.0,
             }
@@ -353,7 +354,7 @@ async def test_recalculate_gas_success(coordinator: DominionSCCoordinator) -> No
         )
     push.assert_called_once()
     assert push.call_args.args[0] == "dominionsc:123_main_gas_energy_cost"
-    assert push.call_args.args[-1] == pytest.approx(10.36 * 2.04149)
+    assert push.call_args.args[-1] == pytest.approx(10.38 * 2.04149)
 
 
 async def test_recalculate_electric_and_gas_both_run(
@@ -439,129 +440,6 @@ async def test_recalculation_network_error_is_caught(
         )
     notify.assert_called_once()
     assert not coordinator.recalculation_lock.locked()
-
-
-async def test_async_update_data_gas_cost_populated(
-    hass: HomeAssistant,
-) -> None:
-    """gas_cost_to_date is populated from statistics when GAS has a cost mode."""
-    from custom_components.dominionsc.const import (
-        CONF_GAS_COST_MODE,
-        COST_MODE_RATE_32S,
-    )
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_USERNAME: "user", CONF_PASSWORD: "password"},
-        options={
-            CONF_COST_MODE: COST_MODE_RATE_8,
-            CONF_GAS_COST_MODE: COST_MODE_RATE_32S,
-        },
-    )
-    entry.add_to_hass(hass)
-    coord = DominionSCCoordinator(hass, entry)
-    coord.api = MagicMock()
-    coord.api.async_login = AsyncMock()
-    coord.api.async_get_accounts = AsyncMock(return_value=(["ELECTRIC", "GAS"], "addr"))
-    coord.api.async_get_forecast = AsyncMock(return_value=None)
-
-    gas_cost_stat_id = "dominionsc:addr_gas_energy_cost"
-    mock_gas_stat = {gas_cost_stat_id: [{"sum": 45.67}]}
-
-    def fake_get_last_statistics(hass_inner, n, stat_id, convert, fields):
-        if stat_id == gas_cost_stat_id:
-            return mock_gas_stat
-        return {}
-
-    with (
-        patch.object(
-            coord,
-            "_insert_statistics",
-            new=AsyncMock(
-                return_value={
-                    "ELECTRIC": datetime(2025, 7, 1),
-                    "GAS": datetime(2025, 7, 1),
-                }
-            ),
-        ),
-        patch("custom_components.dominionsc.coordinator.get_instance") as mock_get_instance,
-    ):
-        mock_get_instance.return_value.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
-        with patch(
-            "custom_components.dominionsc.coordinator.get_last_statistics",
-            side_effect=fake_get_last_statistics,
-        ):
-            result = await coord._async_update_data()
-
-    assert result.gas_cost_to_date == 45.67
-
-
-async def test_async_update_data_gas_cost_empty_stats(
-    hass: HomeAssistant,
-) -> None:
-    """gas_cost_to_date is None when get_last_statistics returns empty."""
-    from custom_components.dominionsc.const import (
-        CONF_GAS_COST_MODE,
-        COST_MODE_RATE_32S,
-    )
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_USERNAME: "user", CONF_PASSWORD: "password"},
-        options={
-            CONF_COST_MODE: COST_MODE_RATE_8,
-            CONF_GAS_COST_MODE: COST_MODE_RATE_32S,
-        },
-    )
-    entry.add_to_hass(hass)
-    coord = DominionSCCoordinator(hass, entry)
-    coord.api = MagicMock()
-    coord.api.async_login = AsyncMock()
-    coord.api.async_get_accounts = AsyncMock(return_value=(["ELECTRIC", "GAS"], "addr"))
-    coord.api.async_get_forecast = AsyncMock(return_value=None)
-
-    with (
-        patch.object(
-            coord,
-            "_insert_statistics",
-            new=AsyncMock(return_value={"ELECTRIC": datetime(2025, 7, 1)}),
-        ),
-        patch("custom_components.dominionsc.coordinator.get_instance") as mock_get_instance,
-    ):
-        mock_get_instance.return_value.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
-        with patch(
-            "custom_components.dominionsc.coordinator.get_last_statistics",
-            return_value={},
-        ):
-            result = await coord._async_update_data()
-
-    assert result.gas_cost_to_date is None
-
-
-async def test_async_update_data_gas_cost_mode_none(
-    hass: HomeAssistant,
-) -> None:
-    """gas_cost_to_date is None when gas cost mode is COST_MODE_NONE."""
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        data={CONF_USERNAME: "user", CONF_PASSWORD: "password"},
-        options={CONF_COST_MODE: COST_MODE_RATE_8},
-    )
-    entry.add_to_hass(hass)
-    coord = DominionSCCoordinator(hass, entry)
-    coord.api = MagicMock()
-    coord.api.async_login = AsyncMock()
-    coord.api.async_get_accounts = AsyncMock(return_value=(["ELECTRIC", "GAS"], "addr"))
-    coord.api.async_get_forecast = AsyncMock(return_value=None)
-
-    with patch.object(
-        coord,
-        "_insert_statistics",
-        new=AsyncMock(return_value={"ELECTRIC": datetime(2025, 7, 1)}),
-    ):
-        result = await coord._async_update_data()
-
-    assert result.gas_cost_to_date is None
 
 
 async def test_async_update_data_uses_stored_service_addr_for_stat_ids(

@@ -269,6 +269,39 @@ async def test_cycle_kwh_sums_change_in_kwh(hass: HomeAssistant) -> None:
     assert await coord._async_gas_cycle_usage("123", ["ELECTRIC"], forecast) is None
 
 
+async def test_gas_cycle_cost_sums_change_since_cycle_start(hass: HomeAssistant) -> None:
+    """Only this cycle's gas cost is summed, not the statistic's lifetime total."""
+    from datetime import date
+    from unittest.mock import AsyncMock, patch
+
+    from custom_components.dominionsc.coordinator import DominionSCCoordinator
+
+    options = {CONF_GAS_COST_MODE: COST_MODE_RATE_32S}
+    entry = MockConfigEntry(domain=DOMAIN, data={"username": "u", "password": "p"}, options=options)
+    entry.add_to_hass(hass)
+    with (
+        patch("custom_components.dominionsc.coordinator.create_cookie_jar", return_value=MagicMock()),
+        patch("custom_components.dominionsc.coordinator.async_create_clientsession", return_value=MagicMock()),
+    ):
+        coord = DominionSCCoordinator(hass, entry)
+    forecast = MagicMock(start_date=date(2026, 7, 1))
+    cost_id = "dominionsc:123_gas_energy_cost"
+    instance = MagicMock()
+    instance.async_add_executor_job = AsyncMock(return_value={cost_id: [{"change": 12.25}, {"change": 3.5}, {"change": None}]})
+    with patch("custom_components.dominionsc.coordinator.get_instance", return_value=instance):
+        assert await coord._async_gas_cycle_cost("123", ["GAS"], forecast) == pytest.approx(15.75)
+        args = instance.async_add_executor_job.call_args.args
+        assert args[2].date() == date(2026, 7, 1)
+        assert args[4] == {cost_id}
+        instance.async_add_executor_job = AsyncMock(return_value={})
+        assert await coord._async_gas_cycle_cost("123", ["GAS"], forecast) is None
+    # No gas account, no forecast, or no gas plan: nothing to report.
+    assert await coord._async_gas_cycle_cost("123", ["ELECTRIC"], forecast) is None
+    assert await coord._async_gas_cycle_cost("123", ["GAS"], None) is None
+    coord.config_entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_GAS_COST_MODE: COST_MODE_NONE})
+    assert await coord._async_gas_cycle_cost("123", ["GAS"], forecast) is None
+
+
 async def test_rate_sensor_updates_on_tick_and_poll(hass: HomeAssistant) -> None:
     """The entity recomputes on the minute timer and on coordinator updates."""
     from datetime import timedelta

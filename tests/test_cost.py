@@ -173,7 +173,7 @@ def test_time_of_use_matches_library() -> None:
 
 
 def test_gas_converts_cubic_feet_with_library_heat_content() -> None:
-    """100 ft³ is 1 CCF = 1.036 therms at the library's default heat content."""
+    """100 ft³ is 1 CCF = 1.038 therms at the library's default heat content."""
     calculator = IntervalCostCalculator(COST_MODE_RATE_32S, 0.0, RATE_32S, MeterUnit.CUBIC_FOOT)
     result = calculator.price(datetime(2026, 9, 1, tzinfo=_ET), 100.0)
     assert result == pytest.approx(2.04149 * float(DEFAULT_THERMS_PER_CCF))

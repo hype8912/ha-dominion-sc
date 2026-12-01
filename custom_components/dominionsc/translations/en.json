@@ -104,46 +104,46 @@
   "entity": {
     "sensor": {
       "cost_to_date": {
-        "name": "Current bill cost to date"
+        "name": "Billing cost to date"
       },
       "end_date": {
-        "name": "Current bill end date"
+        "name": "Billing end date"
       },
       "forecasted_cost": {
-        "name": "Current bill forecasted cost"
+        "name": "Billing forecasted cost"
       },
       "last_changed": {
-        "name": "{account} Latest Data"
+        "name": "{account} latest data"
       },
       "last_updated": {
         "name": "Last Polling"
       },
       "gas_cost_to_date": {
-        "name": "Gas accumulated cost"
+        "name": "Gas cost this billing cycle"
       },
       "start_date": {
-        "name": "Current bill start date"
+        "name": "Billing start date"
       },
       "typical_cost": {
-        "name": "Typical monthly cost"
+        "name": "Billing typical monthly cost"
       },
       "current_electric_rate": {
-        "name": "Current electric rate"
+        "name": "Electric current rate"
       },
       "current_gas_rate": {
-        "name": "Current gas rate"
+        "name": "Gas current rate"
       },
       "days_remaining": {
-        "name": "Days remaining in billing cycle"
+        "name": "Billing days remaining"
       },
       "forecast_vs_typical": {
-        "name": "Forecast vs last year"
+        "name": "Billing forecast vs last year"
       },
       "electric_cycle_usage": {
         "name": "Electric usage this billing cycle"
       },
       "current_electric_period": {
-        "name": "Current electric rate period",
+        "name": "Electric current rate period",
         "state": {
           "on_peak": "On-peak",
           "off_peak": "Off-peak",
@@ -157,7 +157,7 @@
         "name": "Gas usage this billing cycle"
       },
       "current_electric_tier": {
-        "name": "Current electric usage tier"
+        "name": "Electric current usage tier"
       }
     }
   },

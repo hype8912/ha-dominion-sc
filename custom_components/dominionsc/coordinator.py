@@ -298,18 +298,7 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
             for account in accounts
         }
 
-        # Fetch accumulated gas cost from statistics when a gas rate is configured.
-        gas_cost_to_date: float | None = None
-        if "GAS" in accounts:
-            gas_cost_mode, _ = _resolve_gas_cost_config(self.config_entry.options)
-            if gas_cost_mode != COST_MODE_NONE:
-                _, gas_cost_id, _ = _build_statistic_ids(canonical_addr, "GAS")
-                last_gas_cost = await get_instance(self.hass).async_add_executor_job(
-                    get_last_statistics, self.hass, 1, gas_cost_id, True, {"sum"}
-                )
-                if last_gas_cost.get(gas_cost_id):
-                    gas_cost_to_date = last_gas_cost[gas_cost_id][0].get("sum")
-
+        gas_cost_to_date = await self._async_gas_cycle_cost(canonical_addr, accounts, forecast)
         electric_cycle_kwh = await self._async_electric_cycle_kwh(canonical_addr, accounts, forecast)
         gas_cycle_usage = await self._async_gas_cycle_usage(canonical_addr, accounts, forecast)
 
@@ -349,6 +338,24 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         """Sum gas consumption statistics (stored in ft³) since the billing cycle started."""
         return await self._async_cycle_usage(service_addr, "GAS", accounts, forecast)
 
+    async def _async_gas_cycle_cost(
+        self,
+        service_addr: str,
+        accounts: list[str],
+        forecast: Forecast | None,
+    ) -> float | None:
+        """
+        Sum gas cost statistics since the billing cycle started, in USD.
+
+        ``None`` when no gas rate plan is selected, or for the reasons given in
+        :meth:`_async_cycle_total`.
+        """
+        gas_cost_mode, _ = _resolve_gas_cost_config(self.config_entry.options)
+        if "GAS" not in accounts or forecast is None or gas_cost_mode == COST_MODE_NONE:
+            return None
+        _, cost_id, _ = _build_statistic_ids(service_addr, "GAS")
+        return await self._async_cycle_total(cost_id, forecast)
+
     async def _async_cycle_usage(
         self,
         service_addr: str,
@@ -359,29 +366,37 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         """
         Sum an account's consumption statistics since the billing cycle started.
 
-        The total is in the statistic's own unit. Reads the legacy (sole-register)
-        statistic id; for multi-register installs, or when no statistics exist
-        yet, returns ``None``.
-
-        Rows imported earlier in this same poll are queued for the recorder and
-        may not be saved yet, so the total can trail by one poll on top of the
-        API's data delay. ``gas_cost_to_date`` has the same lag.
+        Reads the legacy (sole-register) statistic id, so multi-register
+        installs get ``None``. See :meth:`_async_cycle_total`.
         """
         if account not in accounts or forecast is None:
             return None
         consumption_id, _, _ = _build_statistic_ids(service_addr, account)
+        return await self._async_cycle_total(consumption_id, forecast)
+
+    async def _async_cycle_total(self, statistic_id: str, forecast: Forecast) -> float | None:
+        """
+        Sum a statistic's hourly changes since the billing cycle started.
+
+        The total is in the statistic's own unit, or ``None`` when it has no
+        rows in this cycle.
+
+        Rows imported earlier in this same poll are queued for the recorder and
+        may not be saved yet, so the total can trail by one poll on top of the
+        API's data delay.
+        """
         cycle_start = dt_util.start_of_local_day(forecast.start_date)
         rows = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period,
             self.hass,
             cycle_start,
             None,
-            {consumption_id},
+            {statistic_id},
             "hour",
             None,
             {"change"},
         )
-        series = rows.get(consumption_id)
+        series = rows.get(statistic_id)
         if not series:
             return None
         return sum(row.get("change") or 0.0 for row in series)

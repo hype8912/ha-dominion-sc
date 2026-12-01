@@ -220,7 +220,7 @@ def test_cost_engine_prices_prior_flat_period(mode: str, plan: RatePlan, prior_r
 
 @pytest.mark.parametrize(("mode", "plan", "prior_rate"), _PRIOR_PERIOD_GAS_RATES)
 def test_cost_engine_prices_prior_gas_period(mode: str, plan: RatePlan, prior_rate: float) -> None:
-    """Gas intervals in the superseded period use the archived price (100 ft³ = 1.036 therms)."""
+    """Gas intervals in the superseded period use the archived price (100 ft³ = 1.038 therms)."""
     result = interval_cost(100.0, datetime(2025, 10, 15), 0, mode, 0, plan)
     assert result == pytest.approx(prior_rate * float(DEFAULT_THERMS_PER_CCF))
 

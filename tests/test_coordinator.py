@@ -64,6 +64,7 @@ def _no_cycle_usage_query():
     with (
         patch.object(DominionSCCoordinator, "_async_electric_cycle_kwh", new=AsyncMock(return_value=None)),
         patch.object(DominionSCCoordinator, "_async_gas_cycle_usage", new=AsyncMock(return_value=None)),
+        patch.object(DominionSCCoordinator, "_async_gas_cycle_cost", new=AsyncMock(return_value=None)),
     ):
         yield
 
@@ -788,7 +789,7 @@ def test_aggregate_gas_with_cost_mode_produces_cost_dict(
         "options",
         {CONF_GAS_COST_MODE: COST_MODE_RATE_32S},
     )
-    # Interval: 100 ft³ on 2026-09-01 (after effective date); cost = 1.036 therms x $2.04149
+    # Interval: 100 ft³ on 2026-09-01 (after effective date); cost = 1.038 therms x $2.04149
     when = datetime(2026, 9, 1, 10, 15, 0)
     forecast = make_forecast(when.date(), when.date())
     read = SimpleNamespace(start_time=when, end_time=when, consumption=100.0)
@@ -796,7 +797,7 @@ def test_aggregate_gas_with_cost_mode_produces_cost_dict(
     _, costs = coordinator._aggregate_hourly_data([read], gas_meta, forecast, when.date(), False)
     assert len(costs) == 1
     hour = when.replace(minute=0)
-    assert abs(costs[hour] - 1.036 * 2.04149) < 1e-6
+    assert abs(costs[hour] - 1.038 * 2.04149) < 1e-6
 
 
 def test_aggregate_fixed_empty_and_tiered_existing(

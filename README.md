@@ -155,7 +155,7 @@ All sensors are diagnostic entities and appear under the device created for your
 
 | Sensor | Description |
 |--------|-------------|
-| **{Account} Latest Data** | Timestamp of the most recent interval inserted into statistics (e.g. "Electric Latest Data"). Useful for checking data freshness. |
+| **{Account} latest data** | Timestamp of the most recent interval inserted into statistics (e.g. "Electric latest data"). Useful for checking data freshness. |
 
 ### Billing sensors (one set per service address)
 
@@ -163,14 +163,14 @@ These sensors are only created when Dominion's billing forecast is available for
 
 | Sensor | Description | Unit |
 |--------|-------------|------|
-| **Current bill cost to date** | Dominion's reported spend in the current billing cycle | USD |
-| **Current bill forecasted cost** | Projected end-of-cycle spend | USD |
-| **Typical monthly cost** | Historical average for comparison | USD |
-| **Current bill start date** | Billing cycle start (hidden by default) | date |
-| **Current bill end date** | Billing cycle end (hidden by default) | date |
+| **Billing cost to date** | Dominion's reported spend in the current billing cycle | USD |
+| **Billing forecasted cost** | Projected end-of-cycle spend | USD |
+| **Billing typical monthly cost** | Historical average for comparison | USD |
+| **Billing start date** | Billing cycle start (hidden by default) | date |
+| **Billing end date** | Billing cycle end (hidden by default) | date |
 | **Last Polling** | UTC timestamp of the most recent coordinator poll | timestamp |
-| **Days remaining in billing cycle** | Whole days until the cycle's projected end date (0 on the last day). Updates just after local midnight | days |
-| **Forecast vs last year** | Forecasted cost minus Dominion's figure for the same period last year; positive means a higher bill. Unavailable when Dominion has no prior-year figure | USD |
+| **Billing days remaining** | Whole days until the cycle's projected end date (0 on the last day). Updates just after local midnight | days |
+| **Billing forecast vs last year** | Forecasted cost minus Dominion's figure for the same period last year; positive means a higher bill. Unavailable when Dominion has no prior-year figure | USD |
 | **Billing data through** | Date through which Dominion's cost to date and usage run. It trails today by Dominion's data delay, which explains why cost to date lags. Disabled by default | date |
 
 ### Usage sensors
@@ -188,7 +188,7 @@ These sensors are only created when Dominion's billing forecast is available for
 
 | Sensor | Description | Unit |
 |--------|-------------|------|
-| **Gas accumulated cost** | Running total of gas cost from long-term statistics (only created when Rate 32S or 32V is selected) | USD |
+| **Gas cost this billing cycle** | Estimated gas cost since the current cycle started, summed from the integration's gas cost statistic. Resets each billing cycle (only created when Rate 32S or 32V is selected) | USD |
 
 ### Current rate sensors
 
@@ -196,10 +196,10 @@ Created when a rate plan (or Fixed Rate) is selected; not created for "None".
 
 | Sensor | Description | Unit |
 |--------|-------------|------|
-| **Current electric rate** | Price per kWh in effect now for your selected plan. Re-evaluated every minute, so time-of-use periods and the May–September season change are picked up between polls. Attributes show the plan, season, and tier or TOU period. | USD/kWh |
-| **Current gas rate** | Price per therm for your selected gas plan | USD/therm |
-| **Current electric rate period** | Time-of-use period in effect now: `on_peak`, `off_peak` or `super_off_peak`. Created only for Rates 5 and 7, and changes at the period boundary rather than at the next poll. The `price` attribute is the rate in force | enum |
-| **Current electric usage tier** | Usage tier in force now (for example `First 800 kWh`). Created only for Rates 1, 6 and 8. Attributes give `tier_upper_bound`, `cycle_usage` and `kwh_to_next_tier`. Disabled by default | text |
+| **Electric current rate** | Price per kWh in effect now for your selected plan. Re-evaluated every minute, so time-of-use periods and the May–September season change are picked up between polls. Attributes show the plan, season, and tier or TOU period. | USD/kWh |
+| **Gas current rate** | Price per therm for your selected gas plan | USD/therm |
+| **Electric current rate period** | Time-of-use period in effect now: `on_peak`, `off_peak` or `super_off_peak`. Created only for Rates 5 and 7, and changes at the period boundary rather than at the next poll. The `price` attribute is the rate in force | enum |
+| **Electric current usage tier** | Usage tier in force now (for example `First 800 kWh`). Created only for Rates 1, 6 and 8. Attributes give `tier_upper_bound`, `cycle_usage` and `kwh_to_next_tier`. Disabled by default | text |
 
 For tiered plans (Rates 1, 6, 8) the tier comes from this billing cycle's consumption statistics, which lag the meter by Dominion's data delay. If no statistics exist yet, the first tier is shown and the `tier_usage_known` attribute is `false`. Multi-register (net-metered) accounts always show the first tier. Fixed charges are not included in the rate.
 
@@ -234,7 +234,7 @@ To find the exact ID in use: go to **Developer Tools** → **Statistics** and se
 6. For gas (if applicable), scroll to **Gas consumption**, click **Add gas source**, and select `..._gas_energy_consumption`
 7. For gas cost tracking, select **Use an entity tracking the total costs** and choose `..._gas_energy_cost`
 
-> **Pick the statistic, not the sensor.** Searching for "gas" (or "electric") in the cost picker also lists the integration's **Gas accumulated cost** and **Current bill cost to date** sensors, because Home Assistant offers every monetary total as a candidate. Those are diagnostic running totals — "Gas accumulated cost" is the lifetime sum since statistics began, not per-hour cost — and choosing one makes the Energy Dashboard show **$0.00** or wrong costs.
+> **Pick the statistic, not the sensor.** Searching for "gas" (or "electric") in the cost picker also lists the integration's **Gas cost this billing cycle** and **Billing cost to date** sensors, because Home Assistant offers every monetary total as a candidate. Those are diagnostic running totals for the current billing cycle, not per-hour cost, and choosing one makes the Energy Dashboard show **$0.00** or wrong costs.
 >
 > Tell them apart by the subtitle in the picker: the statistics you want are labelled **Dominion Energy SC**, while the sensors are labelled with your service address.
 
@@ -256,12 +256,12 @@ automation:
   - alias: "High Energy Cost Alert"
     trigger:
       - platform: numeric_state
-        entity_id: sensor.dominion_energy_sc_current_bill_forecasted_cost
+        entity_id: sensor.dominion_energy_sc_billing_forecasted_cost
         above: 150
     action:
       - service: notify.mobile_app
         data:
-          message: "Your forecasted energy bill is ${{ states('sensor.dominion_energy_sc_current_bill_forecasted_cost') }}"
+          message: "Your forecasted energy bill is ${{ states('sensor.dominion_energy_sc_billing_forecasted_cost') }}"
 ```
 
 ---
@@ -273,7 +273,7 @@ automation:
 This is normal on first install. Dominion reports data with a 24–48 hour delay.
 
 1. Wait at least 24 hours after setup, then manually trigger a refresh: **Settings** → **Devices & Services** → **Dominion Energy SC** → click the three dots → **Reload**
-2. Check that the **{Account} Latest Data** sensor has a timestamp. If it reads "unavailable", Dominion has not yet published data for the current period.
+2. Check that the **{Account} latest data** sensor has a timestamp. If it reads "unavailable", Dominion has not yet published data for the current period.
 3. Check Home Assistant logs (**Settings** → **System** → **Logs**) and search for `dominionsc` — the coordinator logs how many statistics rows it inserted on each poll.
 
 ### Authentication errors
@@ -295,7 +295,7 @@ When an update adds rates for dates that previously had none, the integration po
 
 ### Energy Dashboard shows $0.00 cost while consumption looks right
 
-The cost source is pointing at the wrong thing. In **Settings** → **Dashboards** → **Energy**, edit the source and confirm its cost is set to the `..._electric_energy_cost` / `..._gas_energy_cost` statistic (subtitle **Dominion Energy SC**) rather than one of the integration's accumulated-cost *sensors*, which the picker lists alongside them. See [Adding statistics to the Energy Dashboard](#adding-statistics-to-the-energy-dashboard).
+The cost source is pointing at the wrong thing. In **Settings** → **Dashboards** → **Energy**, edit the source and confirm its cost is set to the `..._electric_energy_cost` / `..._gas_energy_cost` statistic (subtitle **Dominion Energy SC**) rather than one of the integration's cost *sensors*, which the picker lists alongside them. See [Adding statistics to the Energy Dashboard](#adding-statistics-to-the-energy-dashboard).
 
 Home Assistant does not warn when a dashboard references a statistic that has no data — it simply renders $0.00 — so this looks like a calculation failure when it is a wiring problem.
 
@@ -311,7 +311,7 @@ If you see a gap that starts on a specific date, your account's data was not ava
 - **Single Service Address**: Only one service address per Dominion Energy SC account is supported. Multiple service addresses may be added in a future release.
 - **Solar / Net Metering**: If your electric account has two meter registers (grid delivery and solar export), each register is recorded as its own statistic with the last six digits of the meter ID in its name. Dominion does not reliably report which register is import and which is export, so you must identify them yourself when adding them to the Energy Dashboard. Registers are detected only when the account is first set up.
 - **Cost Estimates**: Calculations are estimates based on the selected rate schedule. Actual bills may differ, particularly for historical data where billing-cycle boundaries must be estimated.
-- **Gas Heat Content**: Gas is billed in therms but metered in cubic feet. Costs convert at 1.036 therms per 100 ft³ (the EIA South Carolina average); your bill uses the heat content measured for your billing period, which varies slightly month to month.
+- **Gas Heat Content**: Gas is billed in therms but metered in cubic feet. Costs convert at 1.038 therms per 100 ft³ (the average BTU factor on one account's 2026 bills); your bill uses the heat content measured for your billing period, which varies slightly month to month.
 - **Fixed Charges Not Included**: Daily and monthly fixed charges (Basic Facilities Charge, DER Program charge) are not included in cost statistics. Only energy usage charges are calculated.
 - **Rate 7 Demand Charge**: For Rate 7 (Time-of-Use Demand), only the time-of-use energy portion is tracked. The monthly on-peak billing demand charge cannot be determined from interval data.
 - **TFA**: If your Dominion account has two-factor authentication enabled, you will be prompted to complete it during setup and periodically when the session token expires.

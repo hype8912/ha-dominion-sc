@@ -329,7 +329,9 @@ GAS_CYCLE_USAGE_SENSOR = DominionSCBillingSensorDescription(
 )
 
 
-# Gas cost sensor — registered only when gas cost statistics are being written.
+# Gas cost so far this billing cycle -- registered only when gas cost statistics
+# are being written. The key predates the label and is kept so existing entities
+# are not orphaned.
 GAS_COST_SENSOR = DominionSCBillingSensorDescription(
     key="gas_cost_to_date",
     translation_key="gas_cost_to_date",
@@ -338,8 +340,8 @@ GAS_COST_SENSOR = DominionSCBillingSensorDescription(
     native_unit_of_measurement="USD",
     state_class=SensorStateClass.TOTAL,
     suggested_display_precision=2,
-    # Reads the running sum from the gas cost statistic.
     value_fn=lambda data: data.gas_cost_to_date,
+    last_reset_fn=_cycle_start,
 )
 
 

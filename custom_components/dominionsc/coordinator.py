@@ -63,6 +63,8 @@ without change. See docs/REFACTOR_PLAN.md for the full migration history.
 
 import asyncio
 import logging
+import re
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from string import Template
 from typing import Any, cast
@@ -72,6 +74,7 @@ from dominionsc import (
     DominionSC,
     Forecast,
     RatePlan,
+    TimeOfUseCharge,
     create_cookie_jar,
     estimate_billing_cycles,
 )
@@ -87,6 +90,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    list_statistic_ids,
     statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
@@ -116,6 +120,7 @@ from .models import (
     DominionSCData,
     DominionSCStatisticMetadata,
 )
+from .net_billing import net_billing_costs
 from .statistics_ids import _build_register_statistic_ids, _build_statistic_ids
 
 _LOGGER = logging.getLogger(__name__)
@@ -289,6 +294,8 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         # we need to insert data into statistics.
         last_changed_per_account = await self._insert_statistics(accounts, canonical_addr, forecast)
 
+        await self._async_apply_net_billing(canonical_addr, accounts, forecast, self.config_entry.options)
+
         # Build account-specific data dictionary
         account_data = {
             account: DominionSCAccountData(
@@ -366,13 +373,129 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         """
         Sum an account's consumption statistics since the billing cycle started.
 
-        Reads the legacy (sole-register) statistic id, so multi-register
-        installs get ``None``. See :meth:`_async_cycle_total`.
+        Reads the legacy (sole-register) statistic id. Multi-register
+        installs have none, so their per-register statistics are added together;
+        export registers are negative, which makes the result net usage, as the
+        bill reports it. See :meth:`_async_cycle_total`.
         """
         if account not in accounts or forecast is None:
             return None
         consumption_id, _, _ = _build_statistic_ids(service_addr, account)
-        return await self._async_cycle_total(consumption_id, forecast)
+        total = await self._async_cycle_total(consumption_id, forecast)
+        if total is not None:
+            return total
+
+        totals = [
+            await self._async_cycle_total(register_id, forecast) for register_id in await self._async_register_ids(consumption_id)
+        ]
+        found = [value for value in totals if value is not None]
+        return sum(found) if found else None
+
+    async def _async_statistic_names(self) -> dict[str, str | None]:
+        """Return every statistic id the recorder knows, with its display name."""
+        known = await get_instance(self.hass).async_add_executor_job(list_statistic_ids, self.hass)
+        return {item["statistic_id"]: item.get("name") for item in known}
+
+    async def _async_register_ids(self, consumption_id: str) -> list[str]:
+        """Return the per-register statistic ids that exist beside the legacy *consumption_id*."""
+        pattern = re.compile(re.escape(consumption_id.removesuffix("_energy_consumption")) + r"_\w+_energy_consumption")
+        return [statistic_id for statistic_id in await self._async_statistic_names() if pattern.fullmatch(statistic_id)]
+
+    async def _async_rows(self, ids: set[str], start: datetime, end: datetime | None, field: str) -> dict:
+        """Read hourly statistic rows from the recorder."""
+        return await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period, self.hass, start, end, ids, "hour", None, {field}
+        )
+
+    async def _async_apply_net_billing(
+        self,
+        service_addr: str,
+        accounts: list[str],
+        forecast: Forecast | None,
+        options: Mapping[str, Any],
+        since: date | None = None,
+    ) -> None:
+        """
+        Replace a solar account's hourly electric cost with net-billed cost.
+
+        Netting spans both meter registers and whole billing cycles, so it is worked
+        out from all stored consumption rather than per fetched register. The result
+        goes on the import register's cost statistic (the only one for a merged
+        series). Does nothing without a time-of-use plan or without any export.
+
+        Args:
+            service_addr: Service address used to build statistic IDs.
+            accounts:     Account types on the address.
+            forecast:     Current forecast, the anchor for billing-cycle estimates.
+            options:      Options holding the electric cost mode.
+            since:        Rewrite from this date (recalculation). By default, from
+                          where the existing cost series starts.
+
+        """
+        _, _, plan = _resolve_cost_config(options)
+        if "ELECTRIC" not in accounts or forecast is None or plan is None:
+            return
+        if not any(isinstance(charge, TimeOfUseCharge) for charge in plan.charges):
+            return
+
+        # This poll's rows are only queued so far; wait until they can be read.
+        await get_instance(self.hass).async_block_till_done()
+
+        legacy_id, _, _ = _build_statistic_ids(service_addr, "ELECTRIC")
+        epoch = dt_util.utc_from_timestamp(0)
+        series = await self._async_rows({legacy_id, *await self._async_register_ids(legacy_id)}, epoch, None, "state")
+        hourly: dict[float, float] = {}
+        imported: dict[str, float] = {}
+        has_export = False
+        for statistic_id, rows in series.items():
+            for row in rows:
+                wh = row.get("state") or 0.0
+                hourly[row["start"]] = hourly.get(row["start"], 0.0) + wh
+                imported[statistic_id] = imported.get(statistic_id, 0.0) + max(wh, 0.0)
+                has_export = has_export or wh < 0
+        if not has_export:
+            return
+
+        main_id = max(imported, key=lambda statistic_id: imported[statistic_id])
+        cost_id = main_id.removesuffix("_energy_consumption") + "_energy_cost"
+        tz = await dt_util.async_get_time_zone(self.api.get_timezone())
+        hours = [(datetime.fromtimestamp(start, tz=tz), hourly[start] / 1000) for start in sorted(hourly)]
+        cycles = estimate_billing_cycles(forecast, earliest=hours[0][0].date(), latest=date.today())
+        costs = net_billing_costs(hours, plan, cycles)
+
+        stored = (await self._async_rows({cost_id}, epoch, None, "sum")).get(cost_id, [])
+        if since is None:
+            if stored:
+                since = datetime.fromtimestamp(stored[0]["start"], tz=tz).date()
+            elif options.get(CONF_EXTENDED_BACKFILL) and options.get(CONF_EXTENDED_COST_BACKFILL):
+                since = hours[0][0].date()
+            else:
+                since = forecast.start_date
+
+        stored_sums = {row["start"]: row.get("sum") or 0.0 for row in stored}
+        running = next(
+            (row.get("sum") or 0.0 for row in reversed(stored) if datetime.fromtimestamp(row["start"], tz=tz).date() < since),
+            0.0,
+        )
+        statistics: list[StatisticData] = []
+        for when, cost in costs:
+            if when.date() < since:
+                continue
+            running += cost
+            previous = stored_sums.get(when.timestamp())
+            # Start writing at the first difference; every later sum depends on it.
+            if statistics or previous is None or abs(previous - running) > 1e-6:
+                statistics.append(StatisticData(start=when, state=cost, sum=running))
+
+        if statistics:
+            # Keep the series' own name ("... (meter 123456)"): writing statistics also
+            # writes their metadata, and the regular pass names it after the register.
+            names = await self._async_statistic_names()
+            _, _, name_prefix = _build_statistic_ids(service_addr, "ELECTRIC")
+            name = names.get(cost_id) or (names.get(main_id) or "").replace("consumption", "cost", 1)
+            self._push_cost_statistics(
+                cost_id, name or name_prefix.substitute(stat_type="cost"), statistics, "net billing", running
+            )
 
     async def _async_cycle_total(self, statistic_id: str, forecast: Forecast) -> float | None:
         """
@@ -1424,6 +1547,8 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
                     window_end=window_end,
                     tz=tz,
                 )
+                if rate_plan is not None:
+                    await self._async_apply_net_billing(canonical_addr, accounts, forecast, new_options, since=start_date)
 
         if want_gas:
             if "GAS" not in accounts:

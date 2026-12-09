@@ -183,7 +183,8 @@ The central orchestrator. Key methods:
 | `_backfill_statistics()` | First poll for an account | Loads historical data |
 | `_update_statistics()` | Subsequent polls | Adds new + gap-fills |
 | `_process_and_insert_statistics()` | Both paths above | Fetches, aggregates, writes |
-| `_async_cycle_usage()` | From `_async_update_data` | Sums an account's consumption statistics since the cycle start (via `_async_electric_cycle_kwh()` in kWh and `_async_gas_cycle_usage()` in ft³). Reads the legacy statistic ID only, so multi-register installs get `None`; can trail by one poll because this poll's rows may not be saved yet |
+| `_async_apply_net_billing()` | After each poll and recalculation | For time-of-use plans with solar export, recomputes hourly electric cost from all stored consumption (`net_billing.py`) and rewrites the import register's cost series from the first difference |
+| `_async_cycle_usage()` | From `_async_update_data` | Sums an account's consumption statistics since the cycle start (via `_async_electric_cycle_kwh()` in kWh and `_async_gas_cycle_usage()` in ft³). Reads the legacy statistic ID, falling back to the sum of the per-register IDs (net usage) for multi-register installs; can trail by one poll because this poll's rows may not be saved yet |
 | `async_recalculate_historic_costs()` | From options flow | Re-prices historical data for ELECTRIC and/or GAS (whichever has a non-`COST_MODE_NONE` mode in the new options), each via `_recalculate_one_account()` |
 
 ### `rates.py` — Rate schedule adapter
@@ -554,6 +555,14 @@ and add tests for every new branch.
 | `test_rates.py` | Rate plan registry, cost mode choices, prior-period pricing via library history |
 | `test_const.py` | `clean_service_addr` output |
 | `test_init.py` | `async_setup_entry`, `async_unload_entry`, schema version notification |
+| `test_net_billing.py` | Solar netting, surplus rules, and the coordinator pass that stores net cost |
+| `test_bill_replay.py` | Replays a year of captured API data through the coordinator and a real recorder, and compares it with bills |
+
+`test_bill_replay.py` needs personal data that is never committed: `bills.json` plus the captures it names, in
+`../validation/` or the folder in `DOMINIONSC_VALIDATION_DIR`. Without it the tests skip (so they do not run in CI).
+They take about two minutes; use `-m "not slow"` to leave them out, or `-s --no-cov` to see the comparison tables.
+The gas cost test is marked `xfail(strict=True)` until gas cost matches the bills, so a fix makes it report XPASS
+and the marker has to be removed. Cycles listed with `known_gap` or `known_cost_gap` are printed but not asserted.
 
 ---
 

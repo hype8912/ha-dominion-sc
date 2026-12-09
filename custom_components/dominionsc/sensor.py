@@ -295,11 +295,11 @@ BILLING_SENSORS: tuple[DominionSCBillingSensorDescription, ...] = (
 
 # Electric usage so far this billing cycle -- registered when the service address
 # has an ELECTRIC account. Read from the recorder statistics, so it lags the
-# meter by Dominion's data delay, and is unavailable for multi-register
-# (net-metered) accounts. It can trail by one more poll, because rows imported in
-# the current poll may not be saved yet. Not meant for the Energy dashboard: the
-# hourly consumption statistics already feed it, so adding this would count usage
-# twice.
+# meter by Dominion's data delay. For multi-register (net-metered) accounts it
+# is net usage (import minus export), which can be negative. It can trail by one
+# more poll, because rows imported in the current poll may not be saved yet. Not
+# meant for the Energy dashboard: the hourly consumption statistics already feed
+# it, so adding this would count usage twice.
 ELECTRIC_CYCLE_USAGE_SENSOR = DominionSCBillingSensorDescription(
     key="electric_cycle_usage",
     translation_key="electric_cycle_usage",

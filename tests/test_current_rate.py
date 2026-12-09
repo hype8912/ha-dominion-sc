@@ -582,3 +582,39 @@ def test_tier_sensor_reports_tier_and_headroom() -> None:
     with patch.object(sensor, "_current", return_value=None):
         sensor._refresh_rate()
     assert sensor.native_value is None
+
+
+async def test_cycle_kwh_nets_register_statistics(hass: HomeAssistant) -> None:
+    """Net-metered accounts have no merged statistic: add the registers (export is negative)."""
+    from datetime import date
+    from unittest.mock import patch
+
+    from custom_components.dominionsc.coordinator import DominionSCCoordinator, list_statistic_ids
+
+    entry = MockConfigEntry(domain=DOMAIN, data={"username": "u", "password": "p"}, options={})
+    entry.add_to_hass(hass)
+    with (
+        patch("custom_components.dominionsc.coordinator.create_cookie_jar", return_value=MagicMock()),
+        patch("custom_components.dominionsc.coordinator.async_create_clientsession", return_value=MagicMock()),
+    ):
+        coord = DominionSCCoordinator(hass, entry)
+
+    changes = {
+        "dominionsc:123_electric_111_energy_consumption": 5000.0,
+        "dominionsc:123_electric_222_energy_consumption": -1500.0,
+        # Another fuel and a cost series must not be counted.
+        "dominionsc:123_gas_333_energy_consumption": 900.0,
+        "dominionsc:123_electric_111_energy_cost": 7.0,
+    }
+
+    async def run(func, *args):
+        if func is list_statistic_ids:
+            return [{"statistic_id": statistic_id} for statistic_id in changes]
+        (statistic_id,) = args[3]
+        return {statistic_id: [{"change": changes[statistic_id]}]} if statistic_id in changes else {}
+
+    instance = MagicMock()
+    instance.async_add_executor_job = run
+    with patch("custom_components.dominionsc.coordinator.get_instance", return_value=instance):
+        forecast = MagicMock(start_date=date(2026, 7, 1))
+        assert await coord._async_electric_cycle_kwh("123", ["ELECTRIC"], forecast) == pytest.approx(3.5)

@@ -177,7 +177,7 @@ These sensors are only created when Dominion's billing forecast is available for
 
 | Sensor | Description | Unit |
 |--------|-------------|------|
-| **Electric usage this billing cycle** | kWh recorded since the current cycle started, summed from the integration's consumption statistics. Created for every electric account regardless of rate plan. Lags the meter by Dominion's data delay and is unavailable for multi-register (net-metered) accounts | kWh |
+| **Electric usage this billing cycle** | kWh recorded since the current cycle started, summed from the integration's consumption statistics. Created for every electric account regardless of rate plan. Lags the meter by Dominion's data delay. For multi-register (net-metered) accounts this is net usage (grid import minus solar export), so it can fall or be negative | kWh |
 | **Gas usage this billing cycle** | Cubic feet recorded since the current cycle started, summed from the integration's consumption statistics. Created for every gas account. Same lag as the electric sensor. Disabled by default | ft³ |
 
 > **Note:** Each total is read back right after each poll sends its new data to the recorder, which may not have saved that data yet. These sensors can therefore trail by one more 6-hour poll on top of Dominion's data delay. The gas cost sensor and the electric rate tier work the same way.
@@ -201,7 +201,7 @@ Created when a rate plan (or Fixed Rate) is selected; not created for "None".
 | **Electric current rate period** | Time-of-use period in effect now: `on_peak`, `off_peak` or `super_off_peak`. Created only for Rates 5 and 7, and changes at the period boundary rather than at the next poll. The `price` attribute is the rate in force | enum |
 | **Electric current usage tier** | Usage tier in force now (for example `First 800 kWh`). Created only for Rates 1, 6 and 8. Attributes give `tier_upper_bound`, `cycle_usage` and `kwh_to_next_tier`. Disabled by default | text |
 
-For tiered plans (Rates 1, 6, 8) the tier comes from this billing cycle's consumption statistics, which lag the meter by Dominion's data delay. If no statistics exist yet, the first tier is shown and the `tier_usage_known` attribute is `false`. Multi-register (net-metered) accounts always show the first tier. Fixed charges are not included in the rate.
+For tiered plans (Rates 1, 6, 8) the tier comes from this billing cycle's consumption statistics, which lag the meter by Dominion's data delay. If no statistics exist yet, the first tier is shown and the `tier_usage_known` attribute is `false`. Multi-register (net-metered) accounts use net usage (import minus export). Fixed charges are not included in the rate.
 
 ---
 
@@ -312,7 +312,8 @@ If you see a gap that starts on a specific date, your account's data was not ava
 - **Solar / Net Metering**: If your electric account has two meter registers (grid delivery and solar export), each register is recorded as its own statistic with the last six digits of the meter ID in its name. Dominion does not reliably report which register is import and which is export, so you must identify them yourself when adding them to the Energy Dashboard. Registers are detected only when the account is first set up.
 - **Cost Estimates**: Calculations are estimates based on the selected rate schedule. Actual bills may differ, particularly for historical data where billing-cycle boundaries must be estimated.
 - **Gas Heat Content**: Gas is billed in therms but metered in cubic feet. Costs convert at 1.038 therms per 100 ft³ (the average BTU factor on one account's 2026 bills); your bill uses the heat content measured for your billing period, which varies slightly month to month.
-- **Fixed Charges Not Included**: Daily and monthly fixed charges (Basic Facilities Charge, DER Program charge) are not included in cost statistics. Only energy usage charges are calculated.
+- **Fixed Charges Not Included**: Daily and monthly fixed charges (Basic Facilities Charge, DER Program charge) are not included in cost statistics. Only energy usage charges are calculated, except for solar accounts on a time-of-use plan (below).
+- **Solar cost on time-of-use plans**: Import and export are netted within each time-of-use period over the billing cycle, and fixed charges are included. The net cost is stored on the import register's cost statistic only (hours can be negative), so attach that one to grid consumption and add no compensation for the return register. Surplus export carries over before July 2026 and is credited at $0.03511/kWh from then; both rules are inferred from bills. Billing-cycle dates before the current cycle are estimates.
 - **Rate 7 Demand Charge**: For Rate 7 (Time-of-Use Demand), only the time-of-use energy portion is tracked. The monthly on-peak billing demand charge cannot be determined from interval data.
 - **TFA**: If your Dominion account has two-factor authentication enabled, you will be prompted to complete it during setup and periodically when the session token expires.
 

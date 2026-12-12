@@ -98,6 +98,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfEnergy, Unit
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter, VolumeConverter
@@ -294,7 +295,29 @@ class DominionSCCoordinator(DataUpdateCoordinator[DominionSCData]):
         # we need to insert data into statistics.
         last_changed_per_account = await self._insert_statistics(accounts, canonical_addr, forecast)
 
-        await self._async_apply_net_billing(canonical_addr, accounts, forecast, self.config_entry.options)
+        # Net billing waits for the recorder queue to drain. During startup the
+        # recorder does not drain until HA has finished starting, and HA waits for
+        # this setup to finish, so waiting here deadlocks until bootstrap times out.
+        # Defer it until HA has started.
+        options = self.config_entry.options
+
+        async def _apply_net_billing_when_started(_hass: HomeAssistant) -> None:
+            try:
+                await self._async_apply_net_billing(canonical_addr, accounts, forecast, options)
+            except Exception:
+                _LOGGER.exception("Deferred net billing failed")
+
+        if self.hass.is_running:
+            await self._async_apply_net_billing(canonical_addr, accounts, forecast, options)
+        else:
+            self.config_entry.async_on_unload(
+                async_at_started(
+                    self.hass,
+                    lambda hass: self.config_entry.async_create_background_task(
+                        hass, _apply_net_billing_when_started(hass), "dominionsc_net_billing"
+                    ),
+                )
+            )
 
         # Build account-specific data dictionary
         account_data = {

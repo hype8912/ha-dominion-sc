@@ -129,6 +129,8 @@ class DominionSCBillingSensorDescription(SensorEntityDescription):
 
     value_fn: Callable[[DominionSCData], str | float | date | datetime | None]
     last_reset_fn: Callable[[DominionSCData], datetime | None] | None = None
+    # Optional: extra state attributes (shown in the entity's more-info dialog).
+    attrs_fn: Callable[[DominionSCData], dict[str, Any] | None] | None = None
     # True for values that depend on the calendar date (e.g. days remaining), so
     # the entity re-evaluates just after local midnight instead of waiting for
     # the next 6-hour poll.
@@ -159,6 +161,23 @@ def _forecast_vs_typical(data: DominionSCData) -> float | None:
     if forecast is None or forecast.typical_cost is None:
         return None
     return round(forecast.forecasted_cost - forecast.typical_cost, 2)
+
+
+def _forecast_attributes(data: DominionSCData) -> dict[str, Any] | None:
+    """Explain how the forecast is derived, with the inputs for checking it."""
+    forecast = data.forecast
+    if forecast is None:
+        return None
+    return {
+        "note": (
+            "Dominion projects this as cost per day x days in bill. It is calculated "
+            "separately from the accrued cost to date, so near the end of the cycle it "
+            "can come out slightly below what has already been spent; in that case it "
+            "is raised to the accrued cost."
+        ),
+        "cost_per_day": forecast.cost_per_day,
+        "days_in_bill": forecast.days_in_bill,
+    }
 
 
 def _cycle_start(data: DominionSCData) -> datetime | None:
@@ -223,6 +242,7 @@ BILLING_SENSORS: tuple[DominionSCBillingSensorDescription, ...] = (
         suggested_display_precision=2,
         # Dominion's projected end-of-cycle cost based on current usage trend.
         value_fn=lambda data: data.forecast.forecasted_cost if data.forecast else None,
+        attrs_fn=_forecast_attributes,
     ),
     DominionSCBillingSensorDescription(
         key="typical_cost",
@@ -582,6 +602,14 @@ class DominionSCSensor(CoordinatorEntity[DominionSCCoordinator], SensorEntity):
 
         # Account sensors operate on the per-account data slice.
         return description.value_fn(coordinator_data.accounts[self.account])
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return explanatory attributes for billing sensors that define them."""
+        description = self.entity_description
+        if not isinstance(description, DominionSCBillingSensorDescription) or description.attrs_fn is None:
+            return None
+        return description.attrs_fn(self.coordinator.data)
 
     @property
     def last_reset(self) -> datetime | None:
